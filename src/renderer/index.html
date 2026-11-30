@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ws: wss:; style-src 'self'; script-src 'self'">
+  <title>DnD VTT</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="home">
+    <div id="update" class="update" hidden></div>
+    <h1>DnD VTT <small>D&amp;D 5e</small></h1>
+    <label class="field">Seu nome <input id="name" maxlength="40" placeholder="Ex.: Aragorn / Mestre"></label>
+    <section class="cards">
+      <div class="card">
+        <h2>Hospedar mundo <small>(Mestre)</small></h2>
+        <label class="field">Nome do mundo <input id="world" value="Meu Mundo"></label>
+        <label class="field">Porta <input id="host-port" type="number" value="30500"></label>
+        <button id="host">Hospedar</button>
+      </div>
+      <div class="card">
+        <h2>Entrar na mesa <small>(Jogador)</small></h2>
+        <label class="field">IP do mestre (Radmin/Hamachi) <input id="ip" placeholder="26.x.x.x"></label>
+        <label class="field">Porta <input id="join-port" type="number" value="30500"></label>
+        <button id="join">Entrar</button>
+      </div>
+    </section>
+    <p id="home-error" class="error"></p>
+  </main>
+
+  <main id="room" hidden>
+    <header>
+      <strong id="room-title"></strong>
+      <span id="role-badge" class="badge"></span>
+      <button id="leave" class="secondary">Sair</button>
+    </header>
+    <div id="share" class="share" hidden></div>
+    <div class="room-body">
+      <aside><h3>Na mesa</h3><ul id="users"></ul></aside>
+      <section class="chat">
+        <div id="log"></div>
+        <input id="msg" placeholder="Mensagem... (Enter para enviar)" maxlength="2000">
+      </section>
+    </div>
+  </main>
+
+  <footer id="version" class="version"></footer>
+  <script type="module" src="renderer.js"></script>
+</body>
+</html>

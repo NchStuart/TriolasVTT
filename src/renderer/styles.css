@@ -1,0 +1,28 @@
+:root { --bg:#14161a; --panel:#1d2026; --line:#2c313a; --text:#e6e8eb; --muted:#9aa3ae; --accent:#c8553d; }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--text); font:15px/1.4 system-ui, "Segoe UI", sans-serif; }
+main { padding:32px; max-width:980px; margin:0 auto; }
+h1 small, h2 small { color:var(--muted); font-weight:400; font-size:.6em; }
+.cards { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-top:16px; }
+.card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:18px; }
+.field { display:block; margin:10px 0; color:var(--muted); font-size:13px; }
+input { width:100%; margin-top:4px; padding:8px 10px; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; }
+button { padding:9px 16px; background:var(--accent); color:#fff; border:0; border-radius:6px; cursor:pointer; font-weight:600; }
+button.secondary { background:var(--line); margin-left:auto; }
+button:disabled { opacity:.5; cursor:wait; }
+.error { color:#ff7b6b; min-height:1.4em; }
+header { display:flex; align-items:center; gap:12px; margin-bottom:12px; }
+.badge { padding:2px 8px; border-radius:99px; background:var(--line); font-size:12px; }
+.share { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:10px 14px; margin-bottom:12px; font-size:13px; color:var(--muted); }
+.share code { color:var(--text); background:var(--bg); padding:1px 6px; border-radius:4px; }
+.room-body { display:grid; grid-template-columns:220px 1fr; gap:16px; height:60vh; }
+aside, .chat { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; display:flex; flex-direction:column; min-height:0; }
+aside ul { list-style:none; padding:0; margin:0; }
+aside li { padding:4px 0; }
+aside li::before { content:"●"; margin-right:8px; color:#555; }
+aside li.online::before { color:#58c26a; }
+#log { flex:1; overflow-y:auto; margin-bottom:10px; }
+#log p { margin:4px 0; } #log .sys { color:var(--muted); font-style:italic; }
+
+.update { background:#26303a; border:1px solid var(--line); border-radius:8px; padding:10px 14px; margin-bottom:12px; }
+.version { position:fixed; right:12px; bottom:8px; color:var(--muted); font-size:12px; }
