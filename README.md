@@ -3,7 +3,7 @@
 Um único app com dois modos: **Hospedar** (mestre, sobe o servidor embutido) e **Entrar** (jogador, conecta pelo IP do Radmin/Hamachi). O app se atualiza sozinho a partir das Releases do GitHub.
 
 ## Para os jogadores
-Baixe `DnD-VTT-Setup-x.x.x.exe` na página de Releases e instale (uma vez só). Depois disso, a cada abertura o app verifica e instala versões novas sozinho. Na primeira instalação o Windows pode mostrar o aviso do SmartScreen: "Mais informações" > "Executar assim mesmo".
+Baixe `DnD-VTT-Setup-x.x.x.exe` na página de Releases e instale (uma vez só). O instalador permite escolher a pasta de instalação (escolha uma pasta onde você tenha permissão de escrita; as atualizações seguintes usam a mesma pasta, sem abrir o instalador). Depois disso, a cada abertura o app verifica e instala versões novas sozinho. Na primeira instalação o Windows pode mostrar o aviso do SmartScreen: "Mais informações" > "Executar assim mesmo".
 
 ## Publicar uma versão nova (quem desenvolve)
 1. Envie os arquivos alterados para o repositório (https://github.com/NchStuart/TriolasVTT).

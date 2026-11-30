@@ -71,7 +71,7 @@ function checkForUpdates(): void {
   autoUpdater.on('download-progress', (p: ProgressInfo) => sendUpdate({ state: 'downloading', percent: p.percent }));
   autoUpdater.on('update-downloaded', (i: UpdateInfo) => {
     done({ state: 'downloaded', version: i.version });
-    setTimeout(() => autoUpdater.quitAndInstall(), 1500);
+    setTimeout(() => autoUpdater.quitAndInstall(true, true), 1500); // silencioso e reabre o app
   });
   autoUpdater.on('error', () => done({ state: 'error' }));
 
