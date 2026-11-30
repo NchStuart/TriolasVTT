@@ -1,4 +1,4 @@
-// Contrato de rede entre host e clientes. Mudou algo aqui? Suba PROTOCOL_VERSION.
+// Contrato de rede entre host e clientes.
 export const PROTOCOL_VERSION = 1;
 export const DEFAULT_PORT = 30500;
 
@@ -7,16 +7,18 @@ export type Role = 'gm' | 'player';
 export const Ownership = { NONE: 0, LIMITED: 1, OBSERVER: 2, OWNER: 3 } as const;
 export type OwnershipLevel = 0 | 1 | 2 | 3;
 
-/** Unidade básica de dado do mundo (ator, item, cena, diário...). */
+export type DocumentType = 'actor' | 'item' | 'scene' | 'journal' | 'playlist';
+export const DOCUMENT_TYPES: readonly DocumentType[] = ['actor', 'item', 'scene', 'journal', 'playlist'];
+
 export interface VttDocument {
   id: string;
-  type: string;
+  type: DocumentType;
   name: string;
-  /** Dados visíveis para quem tem permissão de ver o documento. */
-  data: Record<string, unknown>;
-  /** Dados exclusivos do mestre. NUNCA são enviados a jogadores. */
+  any: Record<string, unknown>;
   secret: Record<string, unknown>;
   ownership: { default: OwnershipLevel; users: Record<string, OwnershipLevel> };
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface UserInfo {
