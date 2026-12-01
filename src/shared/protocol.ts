@@ -1,5 +1,5 @@
 // Contrato de rede entre host e clientes. Mudou algo aqui? Suba PROTOCOL_VERSION.
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 export const DEFAULT_PORT = 30500;
 
 export type Role = 'gm' | 'player';
@@ -26,14 +26,33 @@ export interface UserInfo {
   online: boolean;
 }
 
+export interface ChatMessage { type: 'chat'; from: string; text: string; at: number }
+export interface CampaignInfo { id: string; name: string; saved: boolean; preset: boolean }
+
 export interface WorldSnapshot {
   name: string;
   documents: VttDocument[];
   users: UserInfo[];
 }
 
-export interface Scene { id: string; name: string; image: string }
+export interface Scene {
+  id: string;
+  name: string;
+  image: string;
+  feet?: number;
+  calibration?: { widthFeet: number; heightFeet: number };
+  dark?: boolean;
+  turn?: { actor: string | null; inProgress: boolean; version?: string };
+  initiative?: Record<string, number>;
+}
 export interface Sheet {
+  characterName?: string;
+  alignment?: string;
+  languages?: string;
+  skills?: string;
+  talents?: string;
+  magic?: string[];
+  details?: SheetDetails;
   level: number;
   className: string;
   species: string;
@@ -46,6 +65,31 @@ export interface Sheet {
   notes: string;
   weapon?: { name: string; ability: number; dice: string; proficient: boolean };
 }
+export interface SheetDetails {
+  notes: Record<string, string>;
+  counters: Record<string, number>;
+  inspiration: boolean;
+  shield: boolean;
+  slots: { total: number; spent: number }[];
+}
+export interface Monster {
+  id: string;
+  name: string;
+  kind: string;
+  armor: number;
+  initiative: number;
+  hp: number;
+  hitDice: string;
+  speed: number;
+  speedText: string;
+  scores: number[];
+  saves: Record<string, number>;
+  senses: string;
+  cr: string;
+  legendaryUses?: { normal: number; lair?: number };
+  stats: string;
+  actions: { section: string; name: string; description: string }[];
+}
 export interface Token {
   id: string;
   name: string;
@@ -54,7 +98,17 @@ export interface Token {
   x: number;
   y: number;
   hidden: boolean;
+  vision?: number;
+  darkvisionFeet?: number;
+  effectiveDarkvisionFeet?: number;
+  visibleRange?: number;
+  visibleRangeY?: number;
+  movementSpent?: number;
+  attackRange?: number;
   sheet?: Sheet;
+  monsterId?: string;
+  monster?: Monster;
+  needsSheet?: boolean;
 }
 export interface Table {
   level: number;
@@ -63,37 +117,90 @@ export interface Table {
   assignments: Record<string, string>;
   tokens: Token[];
   notes?: string;
+  perception?: Record<string, { visible: string[]; nearby: string[] }>;
 }
 export type TableAction =
   | { kind: 'level'; level: number }
   | { kind: 'notes'; text: string }
   | { kind: 'scene'; name: string; image: string }
+  | { kind: 'scene:delete'; id: string }
+  | { kind: 'scene:vision'; id: string; feet: number; dark: boolean }
+  | { kind: 'scene:calibrate'; id: string; start: { x: number; y: number }; end: { x: number; y: number }; feet: number; aspect: number }
+  | { kind: 'scene:resetScale'; id: string }
+  | { kind: 'turn:start'; scene: string; id: string }
+  | { kind: 'turn:advance'; scene: string; id: string; version: string }
+  | { kind: 'turn:initiative'; scene: string; id: string; score: number | null }
+  | { kind: 'turn:rollInitiative'; scene: string; id: string; mode: 'normal' | 'advantage' | 'disadvantage'; group?: boolean }
+  | { kind: 'turn:exit'; scene: string }
   | { kind: 'transfer'; scene: string; users: string[]; x: number; y: number }
-  | { kind: 'spawn'; scene: string; name: string; owner: string; hidden: boolean; x: number; y: number; creature?: 'goblin-minion' }
+  | { kind: 'spawn'; scene: string; name: string; owner: string; hidden: boolean; x: number; y: number; creature?: string }
   | { kind: 'move'; id: string; x: number; y: number }
   | { kind: 'visibility'; id: string; hidden: boolean }
+  | { kind: 'perception'; id: string; vision: number | null; attackRange: number; darkvisionFeet?: number | null }
   | { kind: 'sheet'; id: string; sheet: Sheet }
   | { kind: 'remove'; id: string };
 
 export type ClientMessage =
-  | { type: 'hello'; protocol: number; name: string; userKey: string; gmToken?: string }
+  | { type: 'hello'; protocol: number; name: string; userKey: string; gmToken?: string; recoveryCode?: string }
+  | { type: 'recovery:issue'; userId: string }
   | { type: 'chat'; text: string }
+  | { type: 'chat:clear' }
   | { type: 'table'; action: TableAction }
   | { type: 'roll'; formula: string; visibility: 'public' | 'private' | 'blind' }
   | { type: 'check:request'; name: string; dc: number; users: string[] }
   | { type: 'check:roll'; id: string; bonus: number; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'ability:roll'; id: string; ability: number; proficiency: boolean; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'attack:roll'; id: string; target: string; mode: 'normal' | 'advantage' | 'disadvantage' }
+  | { type: 'power:use'; id: string; power: string }
+  | { type: 'skill:roll'; id: string; skill: string }
+  | { type: 'monster:roll'; id: string; action: number; target: string }
   | { type: 'doc:upsert'; doc: VttDocument }
   | { type: 'doc:delete'; id: string };
 
 export type ServerMessage =
-  | { type: 'welcome'; userId: string; role: Role; world: WorldSnapshot }
+  | { type: 'welcome'; userId: string; role: Role; world: WorldSnapshot; chatHistory?: ChatMessage[] }
+  | { type: 'recovery:code'; name: string; code: string; expiresAt: number }
   | { type: 'users'; users: UserInfo[] }
-  | { type: 'chat'; from: string; text: string; at: number }
+  | ChatMessage
+  | { type: 'chat:clear' }
   | { type: 'table'; table: Table }
+  | { type: 'powers'; powers: Power[]; skills: string[]; skillDetails?: Record<string, string>; skillAliases?: Record<string, string>; reference: RulesReference }
+  | { type: 'monsters'; monsters: Pick<Monster, 'id' | 'name' | 'cr' | 'armor' | 'hp'>[] }
   | { type: 'check'; id: string; name: string }
   | { type: 'check:done'; id: string }
   | { type: 'doc:upsert'; doc: VttDocument }
   | { type: 'doc:delete'; id: string }
   | { type: 'error'; message: string };
+
+export interface Power {
+  id: string;
+  name: string;
+  classes: string[];
+  species?: string;
+  minLevel: number;
+  spell?: boolean;
+  circle?: number;
+  english?: string;
+  levels?: Record<string, number>;
+  dice?: string[];
+  attack?: boolean;
+  save?: boolean;
+  summary?: string;
+  localizedName?: string;
+  requirements: string;
+  description: string;
+}
+
+export interface RuleFeature {
+  name: string;
+  description: string;
+  dice: string[];
+  level?: number;
+  subclass?: string;
+  summary?: string;
+}
+export interface RulesReference {
+  classes: { name: string; english: string; hitDie?: number; rows: { level: number; bonus: number; features: string; slots: number[];
+    pactSlots?: number; pactCircle?: number }[]; abilities: RuleFeature[] }[];
+  species: (RuleFeature & { english: string })[];
+}

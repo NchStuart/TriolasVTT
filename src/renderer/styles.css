@@ -42,14 +42,56 @@ textarea { width:100%; resize:vertical; background:var(--bg); color:var(--text);
 #starter-map span { display:grid; place-items:center; background-color:#374b37; background-image:linear-gradient(#ffffff15 1px, transparent 1px),linear-gradient(90deg,#ffffff15 1px,transparent 1px); background-size:32px 32px; }
 #starter-map span:last-child { grid-column:span 2; background-color:#60503b; }
 #tokens { position:absolute; inset:0; pointer-events:none; }
+#dark-fog { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+#vision-range { position:absolute; transform:translate(-50%,-50%); border:1px dashed #fff9; border-radius:50%; background:#fff1; pointer-events:none; }
+#token-perception { width:100%; }
+#token-threat { color:#ffb58a; }
+#scene-vision { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:8px; }
+#scene-feet { width:85px; }
+#power-bar { display:flex; align-items:flex-start; flex-wrap:wrap; gap:8px; padding:10px 0; }
+#power-bar details { padding:8px; border:1px solid var(--line); border-radius:6px; max-width:300px; }
+#rules-catalog { padding:8px; margin:8px 0; border:1px solid var(--line); border-radius:6px; }
+#catalog-results { max-height:48vh; overflow:auto; }
+#catalog-results details { padding:4px 8px; }
+#magic-choices { max-height:190px; overflow:auto; }
+#map.dark-map #map-image, #map.dark-map #starter-map { filter:grayscale(1) brightness(.52); }
 .token { position:absolute; transform:translate(-50%,-50%); z-index:1; pointer-events:auto; max-width:100px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; padding:5px 9px; border:2px solid transparent; }
 .token[aria-pressed=true] { border-color:white; }
 .token.hidden-token { opacity:.55; }
 #roll-form button, #gm-tools button { margin-top:6px; }
 #map-status { color:var(--muted); }
+#map-calibration { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+#map-calibration output { width:100%; color:var(--muted); }
+#map-baseline { width:90px; }
+#calibration-point { position:absolute; width:14px; height:14px; border:2px solid white; background:#c8553d; transform:translate(-50%,-50%); border-radius:50%; pointer-events:none; z-index:2; }
+.move-preview-slot { height:2.8em; }
+#move-preview { margin:0; color:#e5c591; }
+#move-preview.too-far { color:#ff9b86; }
+#turn-controls { margin:8px 0; }
+#turn-status { margin:0 0 6px; }
+#turn-controls button { margin:0 4px 4px 0; }
+#turn-next-label { max-width:320px; }
+#turn-initiative-list { max-height:190px; overflow:auto; }
+.initiative-row { display:grid; grid-template-columns:minmax(0, 1fr) 68px minmax(96px,auto) auto; align-items:center; gap:6px; margin:4px 0; }
+.initiative-row input, .initiative-row button { margin:0 !important; }
+.token.current-turn { box-shadow:0 0 0 2px #e8be64; }
+#clear-chat { margin:0 0 8px auto; }
 #open-sheet { margin-top:8px; }
 dialog { width:min(620px, 92vw); max-height:90vh; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:12px; }
 dialog::backdrop { background:#000a; }
+.sheet-heading { position:sticky; top:0; z-index:2; flex-wrap:wrap; margin:0; padding:8px; background:#292437; border-bottom:1px solid #85704e; }
+.sheet-heading h2 { margin:0; }
+.sheet-heading nav { display:flex; gap:6px; }
+.sheet-page { margin:12px 0; padding:14px; border:3px double #9c8055; background:#f5ead8; color:#241b1b; scroll-margin-top:66px; }
+.sheet-page fieldset { margin:10px 0; border:1px solid #aa9472; border-radius:6px; min-width:0; }
+.sheet-page legend { font: bold 1em Georgia, serif; }
+.sheet-page .field { color:#4b3b35; }
+.sheet-page input, .sheet-page textarea { color:#241b1b; background:#fff8ec; border-color:#bda889; }
+.sheet-page input[readonly], .sheet-page textarea[readonly] { background:#eee2cf; }
+.attribute-card output { display:block; margin-bottom:4px; font-weight:bold; }
+.attribute-card div { font-size:.86rem; }
+#sheet-derived, #spell-derived { color:#654725; font-weight:bold; }
+#monster-profile { border:1px solid #9b6759; padding:10px; margin:10px 0; }
 .sheet-fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 10px; }
 #ability-roll, #attack-roll { border-top:1px solid var(--line); margin-top:15px; padding-top:4px; }
 #ability-roll button, #attack-roll button { margin-top:8px; }

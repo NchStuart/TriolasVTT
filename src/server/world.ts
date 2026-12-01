@@ -1,9 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { Role, Table, VttDocument } from '../shared/protocol';
+import { ChatMessage, Role, Table, VttDocument } from '../shared/protocol';
 
-export interface StoredUser { id: string; name: string; role: Role }
+export interface StoredUser { id: string; name: string; role: Role; deviceId?: string }
 
 export const playerId = (key: string) => 'player-' + createHash('sha256').update(key).digest('hex');
 
@@ -14,11 +14,14 @@ export interface WorldData {
   users: Record<string, StoredUser>;
   documents: Record<string, VttDocument>;
   table?: Table;
+  chat?: { message: ChatMessage; recipients?: string[] }[];
+  checks?: Record<string, { name: string; dc: number; pending: string[] }>;
 }
 
 /** Persistência do mundo em um único arquivo JSON (escrita atômica). */
 export class WorldStore {
   data: WorldData;
+  onSaveError?: (error: unknown) => void;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(private file: string, name: string) {
@@ -42,13 +45,16 @@ export class WorldStore {
   /** Agenda uma gravação (agrupa várias mudanças seguidas). */
   save(): void {
     if (this.timer) return;
-    this.timer = setTimeout(() => this.flush(), 500);
+    this.timer = setTimeout(() => {
+      try { this.flush(); }
+      catch (error) { this.onSaveError?.(error); }
+    }, 500);
   }
 
   flush(): void {
     if (this.timer) { clearTimeout(this.timer); this.timer = null; }
     const tmp = this.file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(this.data));
+    fs.writeFileSync(tmp, JSON.stringify(this.data), { flush: true });
     fs.renameSync(tmp, this.file);
   }
 }

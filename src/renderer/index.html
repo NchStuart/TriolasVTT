@@ -18,11 +18,16 @@
         <label id="world-field" class="field" hidden>Nome da campanha <input id="world" maxlength="60"></label>
         <label class="field">Porta <input id="host-port" type="number" value="30500"></label>
         <button id="host">Hospedar</button>
+        <button id="delete-world" class="secondary" disabled>Excluir campanha</button>
       </div>
       <div class="card">
         <h2>Entrar na mesa <small>(Jogador)</small></h2>
         <label class="field">IP do mestre (Radmin/Hamachi) <input id="ip" placeholder="26.x.x.x"></label>
         <label class="field">Porta <input id="join-port" type="number" value="30500"></label>
+        <details>
+          <summary>Recuperar acesso ao personagem</summary>
+          <label class="field">Código fornecido pelo mestre <input id="recovery-code" maxlength="24" autocomplete="off" spellcheck="false"></label>
+        </details>
         <button id="join">Entrar</button>
       </div>
     </section>
@@ -40,6 +45,15 @@
       <aside>
         <h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p>
         <div id="gm-tools" hidden>
+          <details>
+            <summary>Recuperar acesso de jogador</summary>
+            <label class="field">Jogador desconectado <select id="recovery-player"></select></label>
+            <button id="issue-recovery" class="secondary" disabled>Gerar código</button>
+            <label id="recovery-result" class="field" hidden>
+              <span id="recovery-description"></span>
+              <input id="issued-code" readonly>
+            </label>
+          </details>
           <label class="field">Nível inicial <input id="level" type="number" min="1" max="20" value="1"></label>
           <label class="field">Adicionar mapa PNG, JPEG ou WebP <input id="map-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
           <label class="field">Selecionar jogadores <select id="transfer-users" multiple></select></label>
@@ -53,13 +67,31 @@
             </form>
           </details>
           <label class="field">Nome do token <input id="token-name" maxlength="80"></label>
-          <label class="field">Modelo <select id="creature"><option value="">Ficha em branco</option><option value="goblin-minion">Lacaio goblin (SRD)</option></select></label>
+          <label class="field">Buscar criatura <input id="creature-search" placeholder="Nome ou ND"></label>
+          <label class="field">Modelo <select id="creature"><option value="">Ficha em branco</option></select></label>
+          <p id="creature-summary" hidden></p>
           <label class="field">Quem controla <select id="token-owner"></select></label>
           <label><input id="token-hidden" type="checkbox"> Oculto aos jogadores</label>
           <button id="spawn">Posicionar token</button>
           <div id="token-actions" hidden>
             <button id="toggle-token">Ocultar ou revelar</button>
             <button id="remove-token">Remover token</button>
+            <form id="token-perception">
+              <label class="field">Visão em área iluminada (%) <input id="token-vision" type="number" min="0" max="100" placeholder="Automática"></label>
+              <label class="field">Visão no escuro <select id="darkvision-mode">
+                <option value="auto">Usar regra da ficha</option>
+                <option value="manual">Definir alcance</option>
+                <option value="off">Desativada</option>
+              </select></label>
+              <label id="darkvision-distance-field" class="field" hidden>Alcance na escuridão (pés)
+                <input id="darkvision-distance" type="number" min="1" max="20000">
+              </label>
+              <p id="darkvision-status"></p>
+              <label id="attack-range-field" class="field">Alcance de ameaça (%) <input id="attack-range" type="number" min="0" max="100" required></label>
+              <button>Salvar percepção</button>
+              <p id="token-sight"></p>
+              <p id="token-threat" aria-live="polite"></p>
+            </form>
           </div>
           <details>
             <summary>Anotações do mestre</summary>
@@ -70,16 +102,56 @@
       </aside>
       <section class="scene">
         <nav id="map-tabs" aria-label="Mapas"></nav>
+        <button id="delete-map" class="secondary" hidden>Excluir mapa</button>
+        <form id="scene-vision" hidden>
+          <label>Escala anterior (pés) <input id="scene-feet" type="number" min="5" max="20000" required></label>
+          <label><input id="scene-dark" type="checkbox"> Escuridão</label>
+          <button>Salvar regras do mapa</button>
+        </form>
+        <form id="map-calibration" hidden>
+          <output id="map-scale"></output>
+          <label>Distância entre os pontos (pés) <input id="map-baseline" type="number" min="0.1" max="20000" step="any" value="30" required></label>
+          <button id="begin-calibration">Calibrar mapa</button>
+          <button id="cancel-calibration" type="button" class="secondary" hidden>Cancelar calibração</button>
+          <button id="reset-calibration" type="button" class="secondary" hidden>Voltar à escala anterior</button>
+        </form>
+        <div id="turn-controls" hidden>
+          <p id="turn-status" aria-live="polite"></p>
+          <div id="turn-master" hidden>
+            <label id="turn-next-label" class="field"><span id="turn-next-title">Primeiro participante</span>
+              <select id="turn-next"></select>
+            </label>
+            <button id="turn-start">Iniciar sequência</button>
+            <details id="turn-initiative">
+              <summary>Iniciativa</summary>
+              <label><input id="turn-group" type="checkbox" checked> Uma rolagem para criaturas do mesmo modelo</label>
+              <div id="turn-initiative-list"></div>
+            </details>
+          </div>
+          <button id="turn-exit" class="secondary" hidden>Voltar à exploração</button>
+        </div>
         <p id="map-status" aria-live="polite"></p>
+        <div class="move-preview-slot"><p id="move-preview" hidden></p></div>
         <div id="overview" hidden></div>
         <div id="map" hidden>
           <img id="map-image" alt="">
           <div id="starter-map" hidden><span></span><span></span><span></span></div>
+          <canvas id="dark-fog" width="512" height="512" hidden aria-hidden="true"></canvas>
+          <div id="vision-range" hidden></div>
+          <div id="calibration-point" hidden aria-hidden="true"></div>
           <div id="tokens"></div>
         </div>
         <button id="open-sheet" hidden>Ficha do token</button>
+        <section id="power-bar" aria-label="Habilidades e magias" hidden></section>
+        <details id="rules-catalog" hidden>
+          <summary>Catálogo do SRD 5.2.1</summary>
+          <label class="field">Categoria <select id="catalog-kind"><option value="classes">Classes</option><option value="species">Espécies</option><option value="spells">Magias</option></select></label>
+          <label class="field">Buscar <input id="catalog-search" placeholder="Nome, classe ou círculo"></label>
+          <div id="catalog-results"></div>
+        </details>
       </section>
       <section class="chat">
+        <button id="clear-chat" class="secondary" hidden>Limpar chat</button>
         <div id="checks"></div>
         <div id="log"></div>
         <input id="msg" placeholder="Mensagem... (Enter para enviar)" maxlength="2000">
@@ -96,18 +168,40 @@
 
   <dialog id="sheet-dialog">
     <form id="sheet-form">
-      <h2 id="sheet-title"></h2>
+      <header class="sheet-heading">
+        <h2 id="sheet-title"></h2>
+        <nav aria-label="Páginas da ficha"><button id="sheet-page-one" type="button">Personagem</button><button id="sheet-page-two" type="button">Magia e inventário</button></nav>
+      </header>
+      <p id="sheet-readonly" hidden>Ficha para consulta. O mestre pode alterar seus dados.</p>
+      <section id="monster-profile" hidden></section>
+      <section id="sheet-front" class="sheet-page">
+      <label class="field">Nome do personagem <input name="characterName" maxlength="80" required></label>
       <div class="sheet-fields">
         <label class="field">Nível <input name="level" type="number" min="1" max="20" required></label>
-        <label class="field">Classe <input name="className" maxlength="80"></label>
-        <label class="field">Espécie <input name="species" maxlength="80"></label>
+        <label class="field">Classe <input name="className" maxlength="80" list="srd-classes"></label>
+        <label class="field">Espécie <input name="species" maxlength="80" list="srd-species"></label>
         <label class="field">Antecedente <input name="background" maxlength="80"></label>
         <label class="field">PV atuais <input name="hp" type="number" min="0" max="9999" required></label>
         <label class="field">PV máximos <input name="maxHp" type="number" min="1" max="9999" required></label>
         <label class="field">Classe de armadura <input name="armor" type="number" min="0" max="99" required></label>
         <label class="field">Deslocamento (pés) <input name="speed" type="number" min="0" max="999" required></label>
       </div>
+      <datalist id="srd-classes"></datalist>
+      <datalist id="srd-species"></datalist>
+      <p id="sheet-derived"></p>
+      <button id="standard-scores" type="button">Usar conjunto padrão</button>
+      <button id="starting-hp" type="button">Calcular PV iniciais</button>
       <div class="sheet-fields" id="sheet-abilities"></div>
+      <div class="sheet-fields">
+        <label class="field">Alinhamento <input name="alignment" maxlength="300"></label>
+        <label class="field">Idiomas <input name="languages" maxlength="300"></label>
+        <label class="field">Perícias proficientes, separadas por vírgula <input name="skills" maxlength="300" placeholder="Perception, Stealth"></label>
+        <label class="field">Talentos e escolhas de classe <input name="talents" maxlength="300"></label>
+      </div>
+      <fieldset><legend>Defesas, recursos e treinamento</legend><div class="sheet-fields" id="sheet-resources"></div>
+        <label><input id="sheet-inspiration" type="checkbox"> Inspiração heroica</label>
+        <label><input id="sheet-shield" type="checkbox"> Escudo equipado</label>
+      </fieldset>
       <details>
         <summary>Arma da ficha</summary>
         <div class="sheet-fields">
@@ -117,9 +211,17 @@
         </div>
         <label><input id="weapon-proficiency" type="checkbox"> Proficiência na arma</label>
       </details>
-      <label class="field">Equipamento, magias e traços <textarea name="notes" rows="4" maxlength="5000"></textarea></label>
+      </section>
+      <section id="sheet-back" class="sheet-page">
+      <h3>Conjuração e inventário</h3>
+      <p id="spell-derived"></p>
+      <fieldset><legend>Espaços por círculo</legend><div class="sheet-fields" id="sheet-slots"></div></fieldset>
+      <fieldset id="sheet-magic" hidden><legend>Truques conhecidos e magias preparadas</legend><div id="magic-choices"></div></fieldset>
+      <fieldset><legend>Aparência, história, equipamento e moedas</legend><div class="sheet-fields" id="sheet-inventory"></div></fieldset>
+      <label class="field">Anotações <textarea name="notes" rows="4" maxlength="5000"></textarea></label>
+      </section>
       <button id="close-sheet" type="button" class="secondary">Fechar</button>
-      <button>Salvar ficha</button>
+      <button id="save-sheet" type="submit">Salvar ficha</button>
     </form>
     <form id="ability-roll">
       <label class="field">Rolar atributo <select id="ability"></select></label>
