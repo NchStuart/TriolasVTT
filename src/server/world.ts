@@ -1,8 +1,11 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { Role, VttDocument } from '../shared/protocol';
+import { createHash } from 'crypto';
+import { Role, Table, VttDocument } from '../shared/protocol';
 
 export interface StoredUser { id: string; name: string; role: Role }
+
+export const playerId = (key: string) => 'player-' + createHash('sha256').update(key).digest('hex');
 
 export interface WorldData {
   version: 1;
@@ -10,6 +13,7 @@ export interface WorldData {
   createdAt: number;
   users: Record<string, StoredUser>;
   documents: Record<string, VttDocument>;
+  table?: Table;
 }
 
 /** Persistência do mundo em um único arquivo JSON (escrita atômica). */
@@ -22,6 +26,17 @@ export class WorldStore {
     this.data = fs.existsSync(file)
       ? JSON.parse(fs.readFileSync(file, 'utf8'))
       : { version: 1, name, createdAt: Date.now(), users: {}, documents: {} };
+    for (const [old, user] of Object.entries(this.data.users)) {
+      if (!old.startsWith('p-') || user.role !== 'player') continue;
+      const id = playerId(old.slice(2));
+      this.data.users[id] = { ...user, id };
+      delete this.data.users[old];
+      for (const doc of Object.values(this.data.documents)) {
+        if (!Object.hasOwn(doc.ownership.users, old)) continue;
+        doc.ownership.users[id] = doc.ownership.users[old];
+        delete doc.ownership.users[old];
+      }
+    }
   }
 
   /** Agenda uma gravação (agrupa várias mudanças seguidas). */

@@ -2,8 +2,11 @@ import { app, BrowserWindow, ipcMain } from 'electron';
 import { autoUpdater, ProgressInfo, UpdateInfo } from 'electron-updater';
 import * as os from 'os';
 import * as path from 'path';
+import * as fs from 'fs';
+import { randomUUID } from 'crypto';
 import { GameServer } from '../server/server';
 import { WorldStore } from '../server/world';
+import { adventures } from '../server/adventures';
 
 let win: BrowserWindow | null = null;
 let server: GameServer | null = null;
@@ -34,19 +37,45 @@ function listAddresses() {
   return out.sort((a, b) => rank(a.kind) - rank(b.kind));
 }
 
-const slug = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'mundo';
-
 ipcMain.handle('net:addresses', () => listAddresses());
 
-ipcMain.handle('host:start', async (_e, opts: { port: number; worldName: string }) => {
-  if (server) throw new Error('Já existe um mundo sendo hospedado.');
-  const worldName = String(opts.worldName || 'Meu Mundo').trim().slice(0, 60);
-  const file = path.join(app.getPath('userData'), 'worlds', slug(worldName) + '.json');
-  const s = new GameServer(new WorldStore(file, worldName));
-  try { await s.start(Number(opts.port)); }
-  catch (err: any) { throw new Error(err?.code === 'EADDRINUSE' ? 'Porta em uso. Escolha outra.' : String(err?.message ?? err)); }
-  server = s;
-  return { port: Number(opts.port), gmToken: s.gmToken };
+const worldsPath = () => path.join(app.getPath('userData'), 'worlds');
+let starting = false;
+
+ipcMain.handle('worlds:list', () => {
+  const root = worldsPath();
+  fs.mkdirSync(root, { recursive: true });
+  const worlds = fs.readdirSync(root).filter(file => /^[a-z0-9-]+\.json$/.test(file)).flatMap(file => {
+    try {
+      const { name } = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+      return typeof name === 'string' ? [{ id: file.slice(0, -5), name }] : [];
+    } catch { return []; }
+  });
+  const presets = Object.entries(adventures).filter(([id]) => !worlds.some(world => world.id === id));
+  return [...presets.map(([id, { name }]) => ({ id, name })), ...worlds];
+});
+
+ipcMain.handle('host:start', async (_e, opts: { port: number; worldName: string; worldId: string }) => {
+  if (server || starting) throw new Error('Já existe um mundo sendo hospedado.');
+  const port = Number(opts.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Informe uma porta entre 1 e 65535.');
+  const worldName = String(opts.worldName ?? '').trim().slice(0, 60);
+  const id = opts.worldId || randomUUID();
+  if (!/^[a-z0-9-]{1,100}$/.test(id) || (!opts.worldId && !worldName)) throw new Error('Informe uma campanha válida.');
+  const file = path.join(worldsPath(), id + '.json');
+  const adventure = Object.hasOwn(adventures, id) ? adventures[id] : undefined;
+  if (opts.worldId && !adventure && !fs.existsSync(file)) throw new Error('Campanha não encontrada.');
+  starting = true;
+  try {
+    const store = new WorldStore(file, adventure?.name ?? worldName);
+    if (adventure && !store.data.table) store.data.table = adventure.createTable();
+    const s = new GameServer(store);
+    await s.start(port);
+    server = s;
+    return { port, gmToken: s.gmToken };
+  } catch (err: any) {
+    throw new Error(err?.code === 'EADDRINUSE' ? 'Porta em uso. Escolha outra.' : String(err?.message ?? err));
+  } finally { starting = false; }
 });
 
 ipcMain.handle('host:stop', () => { server?.stop(); server = null; });

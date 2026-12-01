@@ -14,7 +14,7 @@ if errorlevel 1 (
   exit /b 1
 )
 set CSC_IDENTITY_AUTO_DISCOVERY=false
-call npm install || goto erro
+call npm ci || goto erro
 call npm run dist || goto erro
 echo.
 echo Pronto! Os arquivos estao na pasta "release":

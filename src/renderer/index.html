@@ -2,7 +2,7 @@
 <html lang="pt-BR">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ws: wss:; style-src 'self'; script-src 'self'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src ws: wss:; img-src 'self' data:; style-src 'self'; script-src 'self'">
   <title>DnD VTT</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -14,7 +14,8 @@
     <section class="cards">
       <div class="card">
         <h2>Hospedar mundo <small>(Mestre)</small></h2>
-        <label class="field">Nome do mundo <input id="world" value="Meu Mundo"></label>
+        <label class="field">Campanhas <select id="worlds"><option value="campanha-inicial">Campanha Inicial</option><option value="">+ Nova campanha</option></select></label>
+        <label id="world-field" class="field" hidden>Nome da campanha <input id="world" maxlength="60"></label>
         <label class="field">Porta <input id="host-port" type="number" value="30500"></label>
         <button id="host">Hospedar</button>
       </div>
@@ -36,14 +37,101 @@
     </header>
     <div id="share" class="share" hidden></div>
     <div class="room-body">
-      <aside><h3>Na mesa</h3><ul id="users"></ul></aside>
+      <aside>
+        <h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p>
+        <div id="gm-tools" hidden>
+          <label class="field">Nível inicial <input id="level" type="number" min="1" max="20" value="1"></label>
+          <label class="field">Adicionar mapa PNG, JPEG ou WebP <input id="map-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+          <label class="field">Selecionar jogadores <select id="transfer-users" multiple></select></label>
+          <button id="transfer">Transferir para o mapa</button>
+          <details>
+            <summary>Solicitar teste</summary>
+            <form id="request-check">
+              <label class="field">Nome do teste <input id="check-name" maxlength="100" required></label>
+              <label class="field">CD <input id="check-dc" type="number" min="1" max="99" value="15" required></label>
+              <button>Solicitar aos selecionados</button>
+            </form>
+          </details>
+          <label class="field">Nome do token <input id="token-name" maxlength="80"></label>
+          <label class="field">Modelo <select id="creature"><option value="">Ficha em branco</option><option value="goblin-minion">Lacaio goblin (SRD)</option></select></label>
+          <label class="field">Quem controla <select id="token-owner"></select></label>
+          <label><input id="token-hidden" type="checkbox"> Oculto aos jogadores</label>
+          <button id="spawn">Posicionar token</button>
+          <div id="token-actions" hidden>
+            <button id="toggle-token">Ocultar ou revelar</button>
+            <button id="remove-token">Remover token</button>
+          </div>
+          <details>
+            <summary>Anotações do mestre</summary>
+            <textarea id="notes" rows="8" maxlength="20000" aria-label="Anotações do mestre"></textarea>
+            <button id="save-notes">Salvar anotações</button>
+          </details>
+        </div>
+      </aside>
+      <section class="scene">
+        <nav id="map-tabs" aria-label="Mapas"></nav>
+        <p id="map-status" aria-live="polite"></p>
+        <div id="overview" hidden></div>
+        <div id="map" hidden>
+          <img id="map-image" alt="">
+          <div id="starter-map" hidden><span></span><span></span><span></span></div>
+          <div id="tokens"></div>
+        </div>
+        <button id="open-sheet" hidden>Ficha do token</button>
+      </section>
       <section class="chat">
+        <div id="checks"></div>
         <div id="log"></div>
         <input id="msg" placeholder="Mensagem... (Enter para enviar)" maxlength="2000">
+        <form id="roll-form">
+          <label class="field">Dados <input id="formula" placeholder="2d6+3" maxlength="32" required></label>
+          <select id="roll-visibility" aria-label="Visibilidade da rolagem">
+            <option value="public">Pública</option><option value="private">Jogador e mestre</option><option value="blind">Somente mestre</option>
+          </select>
+          <button>Rolar</button>
+        </form>
       </section>
     </div>
   </main>
 
+  <dialog id="sheet-dialog">
+    <form id="sheet-form">
+      <h2 id="sheet-title"></h2>
+      <div class="sheet-fields">
+        <label class="field">Nível <input name="level" type="number" min="1" max="20" required></label>
+        <label class="field">Classe <input name="className" maxlength="80"></label>
+        <label class="field">Espécie <input name="species" maxlength="80"></label>
+        <label class="field">Antecedente <input name="background" maxlength="80"></label>
+        <label class="field">PV atuais <input name="hp" type="number" min="0" max="9999" required></label>
+        <label class="field">PV máximos <input name="maxHp" type="number" min="1" max="9999" required></label>
+        <label class="field">Classe de armadura <input name="armor" type="number" min="0" max="99" required></label>
+        <label class="field">Deslocamento (pés) <input name="speed" type="number" min="0" max="999" required></label>
+      </div>
+      <div class="sheet-fields" id="sheet-abilities"></div>
+      <details>
+        <summary>Arma da ficha</summary>
+        <div class="sheet-fields">
+          <label class="field">Nome <input name="weaponName" maxlength="80"></label>
+          <label class="field">Dado de dano <input name="weaponDice" maxlength="8" placeholder="1d8" pattern="[0-9]{0,2}[dD][0-9]{1,4}"></label>
+          <label class="field">Atributo <select id="weapon-ability"></select></label>
+        </div>
+        <label><input id="weapon-proficiency" type="checkbox"> Proficiência na arma</label>
+      </details>
+      <label class="field">Equipamento, magias e traços <textarea name="notes" rows="4" maxlength="5000"></textarea></label>
+      <button id="close-sheet" type="button" class="secondary">Fechar</button>
+      <button>Salvar ficha</button>
+    </form>
+    <form id="ability-roll">
+      <label class="field">Rolar atributo <select id="ability"></select></label>
+      <label><input id="proficiency" type="checkbox"> Incluir proficiência</label>
+      <select id="ability-mode" aria-label="Modo da rolagem"><option value="normal">Normal</option><option value="advantage">Vantagem</option><option value="disadvantage">Desvantagem</option></select>
+      <button>Rolar com a ficha salva</button>
+    </form>
+    <form id="attack-roll">
+      <label class="field">Alvo <select id="attack-target"></select></label>
+      <button id="attack-button">Rolar ataque e dano</button>
+    </form>
+  </dialog>
   <footer id="version" class="version"></footer>
   <script type="module" src="renderer.js"></script>
 </body>

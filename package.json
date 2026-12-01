@@ -1,6 +1,6 @@
 {
   "name": "dnd-vtt",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "description": "Mesa virtual para D&D 5e (host + clientes via Radmin/Hamachi)",
   "main": "dist/main/main.js",
   "scripts": {
@@ -28,7 +28,8 @@
     },
     "files": [
       "dist/**/*",
-      "package.json"
+      "package.json",
+      "README.md"
     ],
     "win": {
       "target": [
