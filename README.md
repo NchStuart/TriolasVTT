@@ -13,11 +13,6 @@ Baixe `DnD-VTT-Setup-x.x.x.exe` na página de Releases e instale (uma vez só). 
 
 A versão do app vem da tag; não precisa editar o `package.json`. Use sempre um número maior que o anterior.
 
-## Regras do D&D 5e (motor de rolagens)
-Em `src/shared/rules/`: dados e fórmulas, modificadores, condições, modelo de ficha (`ActorData`), pipeline de rolagens (ataque, dano, testes, salvaguardas, salvaguardas contra a morte, teste coletivo) e PV. Todas as rolagens do jogo devem passar por aí, e só o host rola os dados (gerador criptográfico).
-- Testes automáticos: `npm install` e depois `npm test`.
-- No chat do app já funciona `/r 2d6+3` (rola no servidor e mostra para todos).
-
 ## Testar localmente (opcional, precisa de Node.js)
 - `gerar-exe.bat` gera o instalador em `release/` sem publicar nada.
 - Segunda instância no mesmo PC: `npx electron . --user-data-dir=./tmp-jogador`

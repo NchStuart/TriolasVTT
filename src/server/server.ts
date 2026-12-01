@@ -1,17 +1,13 @@
 import { WebSocketServer, WebSocket } from 'ws';
-import { randomBytes, randomInt } from 'crypto';
+import { randomBytes } from 'crypto';
 import {
   ClientMessage, OwnershipLevel, PROTOCOL_VERSION, Role, ServerMessage,
   UserInfo, VttDocument, WorldSnapshot,
 } from '../shared/protocol';
 import { redactFor } from '../shared/permissions';
-import { describeDice, Rng, rollDice } from '../shared/rules/dice';
 import { WorldStore } from './world';
 
 interface Session { ws: WebSocket; userId: string | null; role: Role | null; name: string }
-
-/** Dados do servidor: gerador criptográfico, só o host rola (ninguém consegue "escolher" o resultado). */
-const serverRng: Rng = sides => randomInt(1, sides + 1);
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -84,18 +80,7 @@ export class GameServer {
     switch (msg.type) {
       case 'chat': {
         const text = String(msg.text ?? '').trim().slice(0, 2000);
-        if (!text) break;
-        const cmd = /^\/(?:r|roll)\s+(.+)$/i.exec(text);   // /r 2d6+3
-        if (cmd) {
-          try {
-            const res = rollDice(cmd[1], serverRng);
-            this.broadcast({ type: 'chat', from: s.name, text: `rolou ${res.formula}: ${describeDice(res)} = ${res.total}`, at: Date.now() });
-          } catch (e) {
-            this.send(s, { type: 'error', message: (e as Error).message });
-          }
-        } else {
-          this.broadcast({ type: 'chat', from: s.name, text, at: Date.now() });
-        }
+        if (text) this.broadcast({ type: 'chat', from: s.name, text, at: Date.now() });
         break;
       }
       case 'doc:upsert': {

@@ -7,8 +7,7 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.renderer.json && node scripts/copy-assets.js",
     "start": "npm run build && electron .",
     "dist": "npm run build && electron-builder --win --publish never",
-    "release": "npm run build && electron-builder --win --publish always",
-    "test": "tsx --test tests/*.test.ts"
+    "release": "npm run build && electron-builder --win --publish always"
   },
   "dependencies": {
     "ws": "^8.18.0",
@@ -19,8 +18,7 @@
     "@types/ws": "^8.5.12",
     "electron": "^33.0.0",
     "electron-builder": "^25.0.0",
-    "typescript": "^5.5.0",
-    "tsx": "^4.19.0"
+    "typescript": "^5.5.0"
   },
   "build": {
     "appId": "local.dndvtt",
