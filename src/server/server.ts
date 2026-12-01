@@ -2,14 +2,14 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { randomBytes, randomInt, randomUUID } from 'crypto';
 import {
   ChatMessage, ClientMessage, OwnershipLevel, PROTOCOL_VERSION, Role, ServerMessage,
-  Table, TableAction, UserInfo, VttDocument, WorldSnapshot,
+  Table, TableAction, Token, UserInfo, VttDocument, WorldSnapshot,
 } from '../shared/protocol';
 import { redactFor } from '../shared/permissions';
 import { playerId, WorldStore } from './world';
 import { getMonster, monsterForDisplay, monsterIndex, monsterSheet } from './monsters';
 import { canPrepare, powers, reference, ruleName, skillDetails, skills, usePower, speciesDarkvision, speciesSpeed } from './rules';
 
-interface Session { ws: WebSocket; userId: string | null; role: Role | null; name: string; images: Set<string> }
+interface Session { ws: WebSocket; userId: string | null; role: Role | null; name: string; images: Set<string>; choosingCharacter?: boolean }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -93,6 +93,10 @@ export class GameServer {
       else s.ws.close(4002, 'hello esperado');
       return;
     }
+    if (msg.type === 'character:select') return this.selectCharacter(s, msg.id);
+    if (msg.type === 'character:request') return this.requestCharacter(s);
+    if (msg.type === 'character:decide') return this.decideCharacter(s, msg.userId, msg.approved);
+    if (s.choosingCharacter) return this.send(s, { type: 'error', message: 'Escolha um personagem para continuar.' });
     switch (msg.type) {
       case 'recovery:issue': this.issueRecoveryCode(s, msg.userId); break;
       case 'table': this.updateTable(s, msg.action); break;
@@ -195,14 +199,20 @@ export class GameServer {
     }
     if (recoveredId) this.recoveryCodes.delete(recoveredId);
     s.userId = userId; s.role = role; s.name = name;
-    if (role === 'player') this.ensureCharacter(userId, name);
+    if (role === 'player') {
+      s.choosingCharacter = true;
+      this.ensureCharacter(userId, name);
+    }
     this.store.save();
     const chatHistory = (this.store.data.chat ?? []).filter(entry => !entry.recipients || entry.recipients.includes(userId))
       .map(entry => entry.message);
     this.send(s, { type: 'welcome', userId, role, world: this.snapshotFor(s), chatHistory });
     this.send(s, { type: 'powers', powers, skills: [...skills.keys()], skillDetails,
       skillAliases: Object.fromEntries([...skills.values()].map(skill => [ruleName(skill.legacy), skill.name])), reference });
-    if (role === 'gm') this.send(s, { type: 'monsters', monsters: monsterIndex });
+    if (role === 'gm') {
+      this.send(s, { type: 'monsters', monsters: monsterIndex });
+      this.sendCharacterRequests();
+    } else this.sendCharacterList(s);
     for (const session of this.sessions) if (session.userId) this.sendTable(session);
     for (const [id, check] of Object.entries(this.checks)) {
       if (check.pending.includes(userId)) this.send(s, { type: 'check', id, name: check.name });
@@ -218,20 +228,87 @@ export class GameServer {
 
   private ensureCharacter(userId: string, name: string): void {
     const table = this.table;
-    const scene = table.assignments[userId] ?? table.defaultScene;
-    if (!scene || table.tokens.some(token => token.owner === userId && token.scene === scene)) return;
-    const existing = table.tokens.find(token => token.owner === userId);
-    if (existing) {
-      this.clearTurnActor(existing);
-      Object.assign(existing, { scene, x: .5, y: .5, movementSpent: 0 });
-      return;
-    }
+    const scene = table.assignments[userId] || table.defaultScene;
+    const existing = table.tokens.filter(token => token.owner === userId);
+    for (const token of existing) if (!token.scene) token.scene = scene;
+    if (existing.length || this.archivedCharacters.some(token => token.owner === userId)) return;
     const count = table.tokens.filter(token => token.scene === scene && token.owner).length;
     table.tokens.push({ id: randomUUID(), name, owner: userId, scene, hidden: false, needsSheet: true,
       x: .38 + (count % 4) * .08, y: .43 + (Math.floor(count / 4) % 4) * .065 });
   }
 
+  private get archivedCharacters(): Token[] { return this.store.data.archivedCharacters ??= []; }
+  private get characterRequests(): string[] { return this.store.data.characterRequests ??= []; }
+
+  private sendCharacterList(s: Session, notice?: string): void {
+    const characters = [...this.table.tokens, ...this.archivedCharacters]
+      .filter(token => token.owner === s.userId)
+      .map(token => ({ id: token.id, name: token.name, needsSheet: !token.sheet }));
+    this.send(s, { type: 'character:list', characters, pending: this.characterRequests.includes(s.userId!), notice });
+  }
+
+  private sendCharacterRequests(): void {
+    const requests = this.characterRequests.map(id => ({ id, name: this.store.data.users[id]?.name ?? id }));
+    for (const gm of this.sessions) if (gm.role === 'gm') this.send(gm, { type: 'character:requests', requests });
+  }
+
+  private requestCharacter(s: Session): void {
+    if (s.role !== 'player' || !s.choosingCharacter) return this.deny(s);
+    if (!this.characterRequests.includes(s.userId!)) this.characterRequests.push(s.userId!);
+    this.store.save();
+    this.sendCharacterList(s);
+    this.sendCharacterRequests();
+  }
+
+  private decideCharacter(s: Session, userId: string, approved: boolean): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const user = this.store.data.users[userId];
+    const index = this.characterRequests.indexOf(userId);
+    if (index < 0 || user?.role !== 'player' || typeof approved !== 'boolean') return;
+    this.characterRequests.splice(index, 1);
+    const character: Token | undefined = approved ? {
+      id: randomUUID(), name: 'Novo personagem', owner: userId, scene: '', hidden: false, needsSheet: true, x: .5, y: .5,
+    } : undefined;
+    if (character) this.archivedCharacters.push(character);
+    this.store.save();
+    this.sendCharacterRequests();
+    const player = [...this.sessions].find(session => session.userId === userId && session.choosingCharacter);
+    if (player && character) this.selectCharacter(player, character.id);
+    else if (player) this.sendCharacterList(player, 'O mestre recusou a criação de outro personagem.');
+    else if (character) this.sendTable(s);
+  }
+
+  private selectCharacter(s: Session, id: string): void {
+    if (s.role !== 'player' || !s.choosingCharacter) return this.deny(s);
+    const active = this.table.tokens.filter(token => token.owner === s.userId);
+    const archived = this.archivedCharacters.find(token => token.id === id && token.owner === s.userId);
+    const selected = active.find(token => token.id === id) ?? archived;
+    if (!selected) {
+      this.ensureCharacter(s.userId!, s.name);
+      this.sendCharacterList(s, 'Essa ficha não está mais disponível. Escolha outra.');
+      return;
+    }
+    for (const token of active) if (token !== selected) {
+      this.clearTurnActor(token);
+      this.archivedCharacters.push(token);
+    }
+    this.table.tokens = this.table.tokens.filter(token => token.owner !== s.userId || token === selected);
+    if (archived) {
+      this.archivedCharacters.splice(this.archivedCharacters.indexOf(archived), 1);
+      this.table.tokens.push(archived);
+    }
+    if (!this.table.scenes.some(scene => scene.id === selected.scene)) {
+      selected.scene = this.table.assignments[s.userId!] || this.table.defaultScene;
+    }
+    this.table.assignments[s.userId!] = selected.scene;
+    s.choosingCharacter = false;
+    this.store.save();
+    this.send(s, { type: 'character:selected' });
+    for (const session of this.sessions) if (session.userId) this.sendTable(session);
+  }
+
   private sendTable(s: Session): void {
+    if (s.choosingCharacter) return;
     const table = this.table;
     const withImages = (scenes: Table['scenes']) => scenes.map(entry => {
       if (s.images.has(entry.id)) return { ...entry, image: '' };
@@ -246,10 +323,11 @@ export class GameServer {
         return [token.id, { visible: visible.map(other => other.id), nearby: nearby.map(other => other.id) }];
       }));
       return this.send(s, { type: 'table', table: { ...table, scenes: withImages(table.scenes), perception,
+        archivedCharacters: this.archivedCharacters,
         tokens: table.tokens.map(token => ({ ...token, ...this.visionRanges(token),
           effectiveDarkvisionFeet: this.darkvisionFeet(token), monster: monsterForDisplay(getMonster(token.monsterId)) })) } });
     }
-    const scene = table.assignments[s.userId!] ?? table.defaultScene;
+    const scene = table.assignments[s.userId!] || table.defaultScene;
     this.send(s, { type: 'table', table: {
       level: table.level, defaultScene: scene, assignments: {},
       scenes: withImages(table.scenes.filter(entry => entry.id === scene)).map(entry => {
@@ -308,7 +386,7 @@ export class GameServer {
           if (scene === action.id) delete table.assignments[user];
         }
         table.tokens = table.tokens.filter(token => token.scene !== action.id || token.owner);
-        for (const token of table.tokens) {
+        for (const token of [...table.tokens, ...this.archivedCharacters]) {
           if (token.scene === action.id) Object.assign(token, { scene: destination, x: .5, y: .5, movementSpent: 0 });
         }
         for (const session of this.sessions) session.images.delete(action.id);
@@ -426,7 +504,8 @@ export class GameServer {
       case 'visibility':
       case 'perception':
       case 'remove': {
-        const token = table.tokens.find(entry => entry.id === action.id);
+        const token = table.tokens.find(entry => entry.id === action.id)
+          ?? (s.role === 'gm' && action.kind === 'sheet' ? this.archivedCharacters.find(entry => entry.id === action.id) : undefined);
         if (!token) return;
         if (!this.canControl(s, token)) return this.deny(s);
         if (action.kind === 'remove') {
@@ -484,7 +563,7 @@ export class GameServer {
           if (s.role === 'player' && token.needsSheet) {
             return this.send(s, { type: 'error', message: 'Complete a ficha antes de mover seu personagem.' });
           }
-          if (!point(action.x, action.y)) return;
+          if (!token.scene || !point(action.x, action.y)) return;
           const scene = table.scenes.find(entry => entry.id === token.scene);
           const turn = scene?.turn;
           if (turn && (!turn.inProgress || turn.actor !== token.id)) {
@@ -572,7 +651,7 @@ export class GameServer {
 
   private canControl(s: Session, token: Table['tokens'][number]): boolean {
     return s.role === 'gm' || (token.owner === s.userId
-      && token.scene === (this.table.assignments[s.userId!] ?? this.table.defaultScene));
+      && token.scene === (this.table.assignments[s.userId!] || this.table.defaultScene));
   }
 
   private clearTurnActor(token: Table['tokens'][number]): void {
@@ -753,7 +832,7 @@ export class GameServer {
 
   private users(): UserInfo[] {
     const online = new Set([...this.sessions].map(s => s.userId));
-    return Object.values(this.store.data.users).map(u => ({ ...u, online: online.has(u.id) }));
+    return Object.values(this.store.data.users).map(({ id, name, role }) => ({ id, name, role, online: online.has(id) }));
   }
 
   private broadcastUsers(): void { this.broadcast({ type: 'users', users: this.users() }); }

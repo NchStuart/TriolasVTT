@@ -1,7 +1,7 @@
 import type { CampaignInfo, ChatMessage, ClientMessage, Monster, Power, Role, RuleFeature, RulesReference, Scene, ServerMessage, Sheet, SheetDetails, Table, TableAction, Token, UserInfo } from '../shared/protocol';
 
 // Mantenha em sincronia com src/shared/protocol.ts (o renderer só importa tipos).
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 
 interface VttApi {
   addresses(): Promise<{ iface: string; address: string; kind: string }[]>;
@@ -109,6 +109,36 @@ function log(text: string, cls = ''): void {
 
 function onMessage(msg: ServerMessage): void {
   switch (msg.type) {
+    case 'character:list': {
+      const dialog = $<HTMLDialogElement>('character-dialog');
+      $('character-list').replaceChildren(...msg.characters.map(character => {
+        const row = document.createElement('p');
+        const button = document.createElement('button');
+        button.textContent = character.needsSheet ? `${character.name} · Criar ficha` : character.name;
+        button.onclick = () => send({ type: 'character:select', id: character.id });
+        row.append(button);
+        return row;
+      }));
+      $('character-notice').textContent = msg.notice ?? (msg.pending ? 'Pedido enviado. Aguardando aprovação do mestre.' : '');
+      $<HTMLButtonElement>('request-character').disabled = msg.pending;
+      if (!dialog.open) dialog.showModal();
+      break;
+    }
+    case 'character:selected': $<HTMLDialogElement>('character-dialog').close(); break;
+    case 'character:requests':
+      $('character-requests').hidden = !msg.requests.length;
+      $('character-request-list').replaceChildren(...msg.requests.map(request => {
+        const row = document.createElement('p');
+        row.textContent = request.name + ' ';
+        for (const approved of [true, false]) {
+          const button = document.createElement('button');
+          button.textContent = approved ? 'Aprovar' : 'Recusar';
+          button.onclick = () => send({ type: 'character:decide', userId: request.id, approved });
+          row.append(button, ' ');
+        }
+        return row;
+      }));
+      break;
     case 'recovery:code':
       if (!hosting) break;
       $('recovery-description').textContent = `Código para ${msg.name}, válido até ${new Date(msg.expiresAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}`;
@@ -187,6 +217,9 @@ async function showRoom(info: RoomInfo): Promise<void> {
 }
 
 function showHome(error = ''): void {
+  $<HTMLDialogElement>('character-dialog').close();
+  $('character-requests').hidden = true;
+  $('character-request-list').replaceChildren();
   $('recovery-result').hidden = true;
   $<HTMLInputElement>('issued-code').value = '';
   $<HTMLDialogElement>('sheet-dialog').close();
@@ -313,6 +346,9 @@ $('leave').onclick = async () => {
   } catch (error) { log(errorMessage(error), 'sys'); }
   finally { leaving = false; }
 };
+$('leave-character').onclick = () => $('leave').click();
+$('character-dialog').addEventListener('cancel', event => event.preventDefault());
+$('request-character').onclick = () => send({ type: 'character:request' });
 
 $<HTMLInputElement>('msg').onkeydown = ev => {
   if (ev.key !== 'Enter') return;
@@ -405,6 +441,17 @@ function renderTable(): void {
   const overview = $('overview');
   overview.hidden = activeMap !== 'overview';
   overview.replaceChildren();
+  if (!overview.hidden) {
+    const archived = [...(table.archivedCharacters ?? []), ...table.tokens.filter(token => token.owner && !token.scene)];
+    for (const token of archived) {
+      const row = document.createElement('p');
+      const button = document.createElement('button');
+      button.textContent = `Ficha: ${token.name}`;
+      button.onclick = () => openSheet(token);
+      row.append(users.find(user => user.id === token.owner)?.name ?? '', ' ', button);
+      overview.append(row);
+    }
+  }
   if (!overview.hidden) for (const entry of table.scenes) {
     const who = users.filter(user => user.role === 'player' && (table!.assignments[user.id] ?? table!.defaultScene) === entry.id);
     const row = document.createElement('p');
@@ -445,7 +492,7 @@ function renderTable(): void {
     const areas = scene.id === 'bosque' ? ['Rocha', 'Acampamento', 'Trilha'] : ['Bosque', 'Portão', 'Praça e poço'];
     Array.from($('starter-map').children).forEach((area, index) => { area.textContent = areas[index]; });
   }
-  const tokens = table.tokens.filter(token => token.scene === scene?.id);
+  const tokens = table.tokens.filter(token => token.scene === (scene?.id ?? ''));
   renderDarkness(!!scene?.dark && !hosting, tokens);
   if (!tokens.some(token => token.id === selectedToken)) selectedToken = '';
   if (!hosting && !selectedToken) selectedToken = tokens.find(token => token.owner === userId)?.id ?? '';
@@ -468,7 +515,11 @@ function renderTable(): void {
   renderPowers(selected);
   $('token-actions').hidden = !hosting || !selectedToken;
   $('open-sheet').hidden = !selectedToken;
-  if (sheetToken && sheetToken !== selectedToken) $<HTMLDialogElement>('sheet-dialog').close();
+  if (sheetToken && sheetToken !== selectedToken
+    && !table.archivedCharacters?.some(token => token.id === sheetToken)
+    && !(hosting && table.tokens.some(token => token.id === sheetToken && !token.scene))) {
+    $<HTMLDialogElement>('sheet-dialog').close();
+  }
   const radius = selected?.visibleRange ?? selected?.vision ?? 150;
   const radiusY = selected?.visibleRangeY ?? radius;
   const range = $('vision-range');
@@ -478,12 +529,12 @@ function renderTable(): void {
     range.style.top = `${selected.y * 100}%`;
     range.style.width = `${radius * 2}%`;
     range.style.height = `${radiusY * 2}%`;
-    if (!placement) {
+    if (!placement && scene) {
       if (!hosting && selected.needsSheet) $('map-status').textContent = `${scene?.name} · Complete a ficha de ${selected.name} para andar.`;
       else if (turn && actor?.id !== selected.id) $('map-status').textContent = `${scene?.name} · ${selected.name} aguarda seu turno.`;
       else $('map-status').textContent = `${scene?.name} · Clique no mapa para mover ${selected.name}.`;
     }
-    if (!placement && selected.sheet && (actor?.id === selected.id || (!turn && !hosting))) {
+    if (!placement && scene && selected.sheet && (actor?.id === selected.id || (!turn && !hosting))) {
       const remaining = Math.max(0, selected.sheet.speed - (turn ? selected.movementSpent ?? 0 : 0));
       $('map-status').append(` Deslocamento: ${Number(remaining.toFixed(1))} de ${selected.sheet.speed} pés${turn ? ' neste turno' : ' por clique'}.`);
     }
@@ -1181,12 +1232,13 @@ function openSheet(token: Token): void {
   renderDerived();
   renderMonsterProfile(token);
   $('sheet-title').textContent = token.name;
-  $('ability-roll').hidden = !token.sheet;
+  const archived = table?.archivedCharacters?.some(entry => entry.id === token.id);
+  $('ability-roll').hidden = !token.sheet || !!archived;
   sheetField('weaponName').value = weapon?.name ?? '';
   sheetField('weaponDice').value = weapon?.dice ?? '';
   $<HTMLSelectElement>('weapon-ability').value = String(weapon?.ability ?? 0);
   $<HTMLInputElement>('weapon-proficiency').checked = weapon?.proficient ?? false;
-  $('attack-roll').hidden = !weapon;
+  $('attack-roll').hidden = !weapon || !!archived;
   $('attack-button').textContent = weapon ? `Atacar com ${weapon.name}` : 'Rolar ataque e dano';
   const targets = table!.tokens.filter(entry => entry.scene === token.scene && entry.id !== token.id);
   $('attack-target').replaceChildren(new Option('Sem alvo', ''), ...targets.map(entry => new Option(entry.name, entry.id)));
@@ -1197,7 +1249,8 @@ $('close-sheet').onclick = () => sheetDialog.close();
 sheetDialog.onclose = () => { sheetToken = ''; };
 sheetForm.onsubmit = event => {
   event.preventDefault();
-  const token = table?.tokens.find(entry => entry.id === sheetToken);
+  const token = table?.tokens.find(entry => entry.id === sheetToken)
+    ?? table?.archivedCharacters?.find(entry => entry.id === sheetToken);
   if (!token || (!hosting && token.sheet)) return;
   const value = (name: string) => sheetField(name).value;
   const hp = Number(value('hp'));

@@ -1,5 +1,5 @@
 // Contrato de rede entre host e clientes. Mudou algo aqui? Suba PROTOCOL_VERSION.
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 export const DEFAULT_PORT = 30500;
 
 export type Role = 'gm' | 'player';
@@ -116,6 +116,7 @@ export interface Table {
   scenes: Scene[];
   assignments: Record<string, string>;
   tokens: Token[];
+  archivedCharacters?: Token[];
   notes?: string;
   perception?: Record<string, { visible: string[]; nearby: string[] }>;
 }
@@ -143,6 +144,9 @@ export type TableAction =
 export type ClientMessage =
   | { type: 'hello'; protocol: number; name: string; userKey: string; gmToken?: string; recoveryCode?: string }
   | { type: 'recovery:issue'; userId: string }
+  | { type: 'character:select'; id: string }
+  | { type: 'character:request' }
+  | { type: 'character:decide'; userId: string; approved: boolean }
   | { type: 'chat'; text: string }
   | { type: 'chat:clear' }
   | { type: 'table'; action: TableAction }
@@ -160,6 +164,9 @@ export type ClientMessage =
 export type ServerMessage =
   | { type: 'welcome'; userId: string; role: Role; world: WorldSnapshot; chatHistory?: ChatMessage[] }
   | { type: 'recovery:code'; name: string; code: string; expiresAt: number }
+  | { type: 'character:list'; characters: { id: string; name: string; needsSheet: boolean }[]; pending: boolean; notice?: string }
+  | { type: 'character:selected' }
+  | { type: 'character:requests'; requests: { id: string; name: string }[] }
   | { type: 'users'; users: UserInfo[] }
   | ChatMessage
   | { type: 'chat:clear' }

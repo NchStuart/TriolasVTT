@@ -45,6 +45,10 @@
       <aside>
         <h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p>
         <div id="gm-tools" hidden>
+          <section id="character-requests" hidden>
+            <h3>Pedidos de novo personagem</h3>
+            <div id="character-request-list"></div>
+          </section>
           <details>
             <summary>Recuperar acesso de jogador</summary>
             <label class="field">Jogador desconectado <select id="recovery-player"></select></label>
@@ -166,6 +170,13 @@
     </div>
   </main>
 
+  <dialog id="character-dialog" aria-labelledby="character-title">
+    <h2 id="character-title">Escolher personagem</h2>
+    <div id="character-list"></div>
+    <p id="character-notice" role="status"></p>
+    <button id="request-character" type="button">Criar novo personagem</button>
+    <button id="leave-character" class="secondary" type="button">Sair da campanha</button>
+  </dialog>
   <dialog id="sheet-dialog">
     <form id="sheet-form">
       <header class="sheet-heading">

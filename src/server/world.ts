@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { ChatMessage, Role, Table, VttDocument } from '../shared/protocol';
+import { ChatMessage, Role, Table, Token, VttDocument } from '../shared/protocol';
 
 export interface StoredUser { id: string; name: string; role: Role; deviceId?: string }
 
@@ -14,6 +14,8 @@ export interface WorldData {
   users: Record<string, StoredUser>;
   documents: Record<string, VttDocument>;
   table?: Table;
+  archivedCharacters?: Token[];
+  characterRequests?: string[];
   chat?: { message: ChatMessage; recipients?: string[] }[];
   checks?: Record<string, { name: string; dc: number; pending: string[] }>;
 }
