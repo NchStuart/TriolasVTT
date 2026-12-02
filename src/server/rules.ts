@@ -111,6 +111,7 @@ export const powers: Power[] = [
     return { ...spell, id, english: spell.name, name: spell.name, localizedName: spellNames[spell.name],
       requirements: spellRequirements(spell.requirements, localizedText(`requirement:${spell.name}`)),
       description: localizedText(`spell:${spell.name}`), summary: spellDescriptions[spell.name] ?? localized?.description, spell: true,
+      ritual: /\bor Ritual\b/i.test(spell.requirements),
       classes: spell.classes.map(ruleName), minLevel: 1, levels };
   }),
 ];
@@ -120,17 +121,20 @@ export function canPrepare(power: Power, className: string, level: number, subcl
     || spellAvailable(power.levels?.mago ?? Infinity, power.levels?.[ruleName(className)] ?? Infinity, power.circle ?? 0, subclass, level));
 }
 
-export function usePower(sheet: Sheet, id: string): string | undefined {
+export function usePower(sheet: Sheet, id: string, castCircle?: number, ritual = false): string | undefined {
   const power = powers.find(entry => entry.id === id);
   const className = ruleName(sheet.className);
   const species = ruleName(sheet.species);
   const subclass = sheet.details?.notes.subclass ?? '';
-  if (!power || (power.spell ? !sheet.magic?.includes(id) || !canPrepare(power, className, sheet.level, subclass)
+  if (!power || (power.spell ? !sheet.magic?.includes(id) && !(ritual && className === 'mago' && sheet.spellbook?.includes(id))
+    || !canPrepare(power, className, sheet.level, subclass)
     : sheet.level < power.minLevel || !power.classes.includes(className) && power.species !== species && !(power.species === 'anao' && species === 'dwarf'))) return;
   const modifier = Math.floor((sheet.scores[className === 'mago' || subclass === 'Arcane Trickster' || subclass === 'Eldritch Knight' ? 3 : ['clerigo', 'druida', 'patrulheiro'].includes(className) ? 4 : 5] - 10) / 2);
   const proficiency = 2 + Math.floor((sheet.level - 1) / 4);
   const d4 = () => randomInt(1, 5);
   const d10 = () => randomInt(1, 11);
+  const extra = Math.max(0, (castCircle ?? power.circle ?? 0) - (power.circle ?? 0));
+  const diceTotal = (count: number, sides: number) => Array.from({ length: count }, () => randomInt(1, sides + 1)).reduce((sum, die) => sum + die, 0);
   let detail = power.spell ? 'Uso declarado. Confirme alvos, componentes e efeitos com o mestre.' : power.requirements;
   switch (id) {
     case 'fire-bolt': {
@@ -142,10 +146,16 @@ export function usePower(sheet: Sheet, id: string): string | undefined {
     }
     case 'magic-missile': {
       const damage = d4() + 1;
-      detail = `dano por dardo: ${damage} de força. Confirme os alvos com o mestre.`;
+      detail = `${3 + extra} dardos · ${damage} de dano de força por dardo. Confirme os alvos com o mestre.`;
       break;
     }
-    case 'healing-word': detail = `cura de ${Math.max(0, d4() + d4() + modifier)} PV. Confirme o alvo com o mestre.`; break;
+    case 'healing-word': detail = `cura de ${Math.max(0, diceTotal(2 + 2 * extra, 4) + modifier)} PV. Confirme o alvo com o mestre.`; break;
+    case 'srd:Cure Wounds': detail = `cura de ${Math.max(0, diceTotal(2 + 2 * extra, 8) + modifier)} PV. Confirme o alvo com o mestre.`; break;
+    case 'srd:Burning Hands': case 'srd:Fireball': case 'srd:Lightning Bolt': {
+      const count = (id === 'srd:Burning Hands' ? 3 : 8) + extra;
+      detail = `dano de ${diceTotal(count, 6)} (${count}d6). Resolva alvos e salvaguardas com o mestre.`;
+      break;
+    }
     case 'second-wind': detail = `cura de ${d10() + sheet.level} PV. Uso registrado. Confirme a aplicação dos PV com o mestre.`; break;
   }
   return `${power.name} — ${detail}`;

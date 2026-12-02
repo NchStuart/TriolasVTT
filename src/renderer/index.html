@@ -40,13 +40,46 @@
       <span id="role-badge" class="badge"></span>
       <button id="leave" class="secondary">Sair</button>
     </header>
+    <nav id="gm-menu" aria-label="Controles do mestre" hidden>
+      <button type="button" data-gm-panel="maps" aria-expanded="false" aria-controls="gm-panel-maps">Mapas</button>
+      <button type="button" data-gm-panel="tokens" aria-expanded="false" aria-controls="gm-panel-tokens">Tokens</button>
+      <button type="button" data-gm-panel="inventory" aria-expanded="false" aria-controls="gm-panel-inventory">Inventário e objetos <span class="gm-count" hidden></span></button>
+      <button type="button" data-gm-panel="players" aria-expanded="false" aria-controls="gm-panel-players">Jogadores <span class="gm-count" hidden></span></button>
+      <button type="button" data-gm-panel="xp" aria-expanded="false" aria-controls="gm-panel-xp">XP e progressão</button>
+      <button type="button" data-gm-panel="turns" aria-expanded="false" aria-controls="gm-panel-turns">Combate</button>
+      <button type="button" data-gm-panel="reference" aria-expanded="false" aria-controls="gm-panel-reference">Notas e regras</button>
+    </nav>
     <div id="share" class="share" hidden></div>
     <div class="room-body">
-      <aside>
-        <h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p>
+      <aside id="room-sidebar">
+        <div class="sidebar-view-tools">
+          <button id="sidebar-reading" type="button" class="secondary" aria-pressed="false">Alargar painel</button>
+        </div>
+        <section id="player-sheet-panel" hidden aria-label="Minha ficha"></section>
+        <div id="room-roster"><h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p></div>
         <div id="gm-tools" hidden>
-          <details>
-            <summary>XP e progressão</summary>
+          <div class="gm-panel-header">
+            <h2 id="gm-panel-title"></h2>
+            <button id="gm-panel-close" type="button" class="secondary">Recolher</button>
+          </div>
+          <section id="gm-panel-inventory" class="gm-panel" hidden>
+            <label><input id="enforce-weight" type="checkbox"> Aplicar limites de carga</label>
+            <label><input id="starter-pack-enabled" type="checkbox"> Disponibilizar kit básico na criação</label>
+            <div id="inventory-requests"></div>
+            <form id="gm-inventory">
+              <label class="field">Item do catálogo ou moeda <select id="item-template"></select></label>
+              <label class="field">Nome do item <input id="item-name" maxlength="80" required></label>
+              <label class="field">Peso unitário (kg) <input id="item-weight" type="number" min="0" max="1000000" step=".001" required></label>
+              <label class="field">Quantidade <input id="item-quantity" type="number" min="1" max="1000000" value="1" required></label>
+              <label class="field">Personagem <select id="inventory-character"></select></label>
+              <button type="submit" value="give">Entregar</button>
+              <button type="submit" value="remove">Retirar</button>
+              <button type="submit" value="place">Colocar no mapa</button>
+            </form>
+            <label class="field">Objeto no mapa <select id="inventory-ground"></select></label>
+            <button id="inventory-ground-remove" type="button">Remover objeto</button>
+          </section>
+          <section id="gm-panel-xp" class="gm-panel" hidden>
             <form id="xp-adjust">
               <label class="field">Personagem <select id="xp-character" required></select></label>
               <p id="xp-character-status"></p>
@@ -62,6 +95,22 @@
               <p id="xp-defeat-preview"></p>
               <button>Confirmar derrota e conceder XP</button>
             </form>
+          </section>
+          <section id="gm-panel-players" class="gm-panel" hidden>
+          <div id="gm-roster"></div>
+          <form id="gm-player-sheet">
+            <label class="field">Ficha do personagem <select id="gm-player-character" required></select></label>
+            <button>Abrir ficha</button>
+          </form>
+          <details>
+            <summary>Descansos e magia</summary>
+            <p>Registre um descanso para o personagem selecionado acima.</p>
+            <label class="field">Recuperação Arcana ou Natural (opcional)
+              <input id="magic-recovery" placeholder="Ex.: 1, 1 ou 2">
+            </label>
+            <button type="button" id="magic-short-rest">Descanso curto</button>
+            <button type="button" id="magic-long-rest">Descanso longo</button>
+            <button type="button" id="magic-cunning">Astúcia Mágica do Bruxo</button>
           </details>
           <section id="character-requests" hidden>
             <h3>Pedidos de novo personagem</h3>
@@ -77,7 +126,6 @@
             </label>
           </details>
           <label class="field">Nível inicial <input id="level" type="number" min="1" max="20" value="1"></label>
-          <label class="field">Adicionar mapa PNG, JPEG ou WebP <input id="map-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
           <label class="field">Selecionar jogadores <select id="transfer-users" multiple></select></label>
           <button id="transfer">Transferir para o mapa</button>
           <details>
@@ -89,6 +137,13 @@
               <button>Solicitar aos selecionados</button>
             </form>
           </details>
+          </section>
+          <section id="gm-panel-maps" class="gm-panel" hidden>
+            <label class="field">Adicionar mapa PNG, JPEG ou WebP <input id="map-file" type="file" accept="image/png,image/jpeg,image/webp"></label>
+            <p id="gm-map-context"></p>
+            <div id="gm-map-controls"></div>
+          </section>
+          <section id="gm-panel-tokens" class="gm-panel" hidden>
           <label class="field">Nome do token <input id="token-name" maxlength="80"></label>
           <label class="field">Buscar criatura <input id="creature-search" placeholder="Nome ou ND"></label>
           <label class="field">Modelo <select id="creature"><option value="">Ficha em branco</option></select></label>
@@ -96,6 +151,7 @@
           <label class="field">Quem controla <select id="token-owner"></select></label>
           <label><input id="token-hidden" type="checkbox"> Oculto aos jogadores</label>
           <button id="spawn">Posicionar token</button>
+          <p id="gm-token-context">Selecione um token no mapa para editá-lo.</p>
           <div id="token-actions" hidden>
             <button id="toggle-token">Ocultar ou revelar</button>
             <button id="remove-token">Remover token</button>
@@ -116,11 +172,19 @@
               <p id="token-threat" aria-live="polite"></p>
             </form>
           </div>
+          </section>
+          <section id="gm-panel-turns" class="gm-panel" hidden>
+            <p id="gm-turn-context"></p>
+            <div id="gm-turn-tools"></div>
+          </section>
+          <section id="gm-panel-reference" class="gm-panel" hidden>
           <details>
             <summary>Anotações do mestre</summary>
             <textarea id="notes" rows="8" maxlength="20000" aria-label="Anotações do mestre"></textarea>
             <button id="save-notes">Salvar anotações</button>
           </details>
+          <div id="gm-rules"></div>
+          </section>
         </div>
       </aside>
       <section class="scene">
@@ -237,15 +301,19 @@
       <datalist id="srd-species"></datalist>
       <datalist id="srd-backgrounds"></datalist>
       <datalist id="alignments"></datalist>
+      <datalist id="sheet-subclass-options"></datalist>
       <p id="sheet-derived"></p>
       <button id="standard-scores" type="button">Usar conjunto padrão</button>
       <button id="starting-hp" type="button">Calcular PV iniciais</button>
+      <div id="attribute-creation" hidden></div>
+      <div class="sheet-fields" id="sheet-abilities"></div>
       <fieldset id="guided-creation" hidden>
         <legend>Escolhas de criação</legend>
         <div id="creation-options"></div>
         <p id="creation-summary"></p>
+      <p id="creation-load" aria-live="polite"></p>
       </fieldset>
-      <div class="sheet-fields" id="sheet-abilities"></div>
+      <button id="reset-attribute-roll" type="button" hidden>Liberar nova rolagem de atributos</button>
       <div class="sheet-fields">
         <label class="field">Alinhamento <input name="alignment" maxlength="300" list="alignments"></label>
         <label class="field">Idiomas <input name="languages" maxlength="300"></label>
@@ -269,10 +337,11 @@
       <section id="sheet-back" class="sheet-page">
       <h3>Conjuração e inventário</h3>
       <p id="spell-derived"></p>
-      <fieldset><legend>Espaços por círculo</legend><div class="sheet-fields" id="sheet-slots"></div></fieldset>
+      <fieldset><legend>Espaços por círculo</legend><p id="sheet-slot-help">Espaços são usos compartilhados por círculo. Preparar uma magia não gasta um espaço. Truques e rituais não gastam espaços.</p><div class="sheet-fields" id="sheet-slots"></div></fieldset>
       <fieldset id="sheet-spellbook" hidden><legend>Grimório do Mago</legend><p id="spellbook-limit" aria-live="polite"></p><div id="spellbook-choices"></div></fieldset>
       <fieldset id="sheet-magic" hidden><legend>Truques conhecidos e magias preparadas</legend><p id="magic-limit" aria-live="polite"></p><div id="magic-choices"></div></fieldset>
       <fieldset><legend>Aparência, história, equipamento e moedas</legend><div class="sheet-fields" id="sheet-inventory"></div></fieldset>
+      <fieldset id="sheet-carried"><legend>Itens carregados e peso</legend><p id="sheet-carried-load"></p><ul id="sheet-carried-items"></ul></fieldset>
       <label class="field">Anotações <textarea name="notes" rows="4" maxlength="5000"></textarea></label>
       </section>
       <button id="close-sheet" type="button" class="secondary">Fechar</button>

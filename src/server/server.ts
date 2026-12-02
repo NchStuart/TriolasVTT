@@ -8,15 +8,18 @@ import { redactFor } from '../shared/permissions';
 import { playerId, WorldStore } from './world';
 import { getMonster, monsterForDisplay, monsterIndex, monsterSheet, monsterXp } from './monsters';
 import { canPrepare, powers, reference, ruleName, skillDetails, skills, usePower, speciesDarkvision } from './rules';
-import { abilityNames, alignments, armorClass, backgrounds, catalogWeapon, classTraining, creationError, fightingStyles, initialHp, originFeats, secondWindUses, startingSpeed } from '../shared/creation';
-import { arcaneSubclass, classSubclasses, grantedSubclassSpell, initiativeBonus, levelRequirements, progressionExpertise, sheetXp, spellLimits, spellSlots, xpLevel, xpThresholds } from '../shared/progression';
+import { abilityNames, alignments, armorCatalog, armorClass, backgrounds, catalogWeapon, classTraining, creationError, fightingStyles, initialHp, originFeats, secondWindUses, startingSpeed } from '../shared/creation';
+import { additionalStyleAtStart, arcaneSubclass, availableCasts, classSubclasses, epicFeats, grantedSubclassSpell, initiativeBonus, isArcanum, isMatchingCast, levelRequirements, progressionExpertise, sheetXp, spellLimits, spellSlots, startingAdvancement, xpLevel, xpThresholds } from '../shared/progression';
 import type { ClassEntry, LevelChoices, LevelStep } from '../shared/progression';
+import { carriedGrams, carriedStacks, coinStack, creatureSizes, groundInteractionFeet, inventoryActions, isCoin, itemWeights, loadLimits, loadSpeed, starterItems, startingSizes } from '../shared/inventory';
+import type { GroundItem, InventoryRequest, ItemSpec, ItemStack } from '../shared/inventory';
 
 interface Session { ws: WebSocket; userId: string | null; role: Role | null; name: string; images: Set<string>; choosingCharacter?: boolean }
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 const rollModes = ['normal', 'advantage', 'disadvantage'];
+const magicCounters = ['slotRecovery', 'magicalCunning', 'arcanum6', 'arcanum7', 'arcanum8', 'arcanum9'];
 const damageFormula = /^(\d{0,2})d(\d{1,4})$/i;
 const abilityModifier = (score: number) => Math.floor((score - 10) / 2);
 const nameKey = (value: string) => value.normalize('NFKD').replace(/\p{M}/gu, '').trim().replace(/\s+/g, ' ').toLowerCase();
@@ -101,6 +104,18 @@ export class GameServer {
     if (msg.type === 'character:decide') return this.decideCharacter(s, msg.userId, msg.approved);
     if (s.choosingCharacter) return this.send(s, { type: 'error', message: 'Escolha um personagem para continuar.' });
     switch (msg.type) {
+      case 'inventory:mode':
+        if (s.role !== 'gm') return this.deny(s);
+        if (typeof msg.enforced !== 'boolean') return;
+        this.table.enforceWeight = msg.enforced;
+        if (typeof msg.starterPack === 'boolean') this.table.starterPackEnabled = msg.starterPack;
+        this.syncProgression();
+        break;
+      case 'inventory:edit': case 'inventory:place': case 'inventory:remove': this.editInventory(s, msg); break;
+      case 'inventory:request': this.requestInventory(s, msg); break;
+      case 'inventory:decide': this.decideInventory(s, msg.id, msg.approved); break;
+      case 'attributes:roll': this.rollAttributes(s, msg.id); break;
+      case 'attributes:reset': this.rollAttributes(s, msg.id, true); break;
       case 'xp:adjust': this.adjustXp(s, msg); break;
       case 'xp:defeat': this.awardDefeat(s, msg); break;
       case 'level:approve': this.approveLevel(s, msg.id); break;
@@ -114,6 +129,8 @@ export class GameServer {
       case 'ability:roll': this.rollAbility(s, msg); break;
       case 'attack:roll': this.rollAttack(s, msg); break;
       case 'power:use': this.rollPower(s, msg); break;
+      case 'magic:rest': this.restMagic(s, msg); break;
+      case 'magic:cunning': this.magicalCunning(s, msg.id); break;
       case 'skill:roll': this.rollSkill(s, msg); break;
       case 'monster:roll': this.rollMonster(s, msg); break;
       case 'chat:clear':
@@ -216,6 +233,7 @@ export class GameServer {
       .map(entry => entry.message);
     this.send(s, { type: 'welcome', userId, role, world: this.snapshotFor(s), chatHistory });
     this.send(s, { type: 'powers', powers, skills: [...skills.keys()], skillDetails,
+      skillLabels: Object.fromEntries([...skills.values()].map(skill => [skill.name, skill.legacy])),
       skillAliases: Object.fromEntries([...skills.values()].map(skill => [ruleName(skill.legacy), skill.name])), reference });
     if (role === 'gm') {
       this.send(s, { type: 'monsters', monsters: monsterIndex });
@@ -251,6 +269,195 @@ export class GameServer {
   private syncProgression(): void {
     this.store.save();
     for (const session of this.sessions) if (session.userId) this.sendTable(session);
+  }
+
+  private get groundItems(): GroundItem[] { return this.table.groundItems ??= []; }
+  private get inventoryRequests(): InventoryRequest[] { return this.table.inventoryRequests ??= []; }
+
+  private effectiveSpeed(token: Token): number {
+    const item = this.groundItems.find(entry => entry.id === token.handling?.item && entry.scene === token.scene);
+    return token.sheet ? loadSpeed(token.sheet, !!this.table.enforceWeight, item ? item.grams * item.quantity : 0,
+      getMonster(token.monsterId)?.name === 'Mule' ? 1 : 0) : 0;
+  }
+
+  private editInventory(s: Session, msg: Extract<ClientMessage, { type: 'inventory:edit' | 'inventory:place' | 'inventory:remove' }>): void {
+    if (s.role !== 'gm') return this.deny(s);
+    if (msg.type === 'inventory:remove') {
+      this.removeGround(msg.id);
+      this.syncProgression();
+      return;
+    }
+    if (!isObj(msg.item) || typeof msg.item.name !== 'string' || !msg.item.name.trim()
+      || !Number.isInteger(msg.item.grams) || msg.item.grams < 0 || msg.item.grams > 1_000_000_000
+      || !Number.isInteger(msg.quantity) || !msg.quantity || Math.abs(msg.quantity) > 1_000_000) return;
+    const coin = isCoin(msg.item.coin) ? msg.item.coin : undefined;
+    const name = msg.item.name.trim().slice(0, 80);
+    const spec: ItemSpec = coin ? coinStack(coin, 1) : { name, grams: Object.hasOwn(itemWeights, name) ? itemWeights[name] : msg.item.grams };
+    if (msg.type === 'inventory:place') {
+      if (!this.table.scenes.some(scene => scene.id === msg.scene) || ![msg.x, msg.y].every(value => Number.isFinite(value) && value >= 0 && value <= 1) || msg.quantity < 0) return;
+      this.groundItems.push({ ...spec, id: randomUUID(), scene: msg.scene, x: msg.x, y: msg.y, quantity: msg.quantity });
+    } else {
+      const token = this.characters.find(entry => entry.id === msg.id);
+      if (!token?.sheet) return;
+      const found = carriedStacks(token.sheet).find(entry => entry.coin === spec.coin && entry.name === spec.name && entry.grams === spec.grams);
+      if (msg.quantity < 0 && (!found || found.quantity < -msg.quantity)) {
+        return this.send(s, { type: 'error', message: 'O personagem não tem essa quantidade do item com esse peso.' });
+      }
+      if (msg.quantity < 0 && found?.quantity === -msg.quantity) {
+        const sheet = token.sheet;
+        if (sheet.weapon?.name === spec.name) delete sheet.weapon;
+        const armor = sheet.equippedArmor ?? sheet.creation?.armor;
+        const shield = spec.name === 'Escudo' && sheet.details?.shield;
+        if (armor === spec.name || shield) {
+          if (shield) this.detailsFor(sheet).shield = false;
+          sheet.equippedArmor = armor === spec.name ? 'Sem armadura' : armor ?? 'Sem armadura';
+          this.refreshLevelStats(sheet, this.classOf(sheet));
+        }
+      }
+      this.changeInventory(token.sheet, spec, msg.quantity);
+    }
+    this.syncProgression();
+  }
+
+  private changeInventory(sheet: NonNullable<Token['sheet']>, item: ItemSpec, quantity: number): void {
+    if (item.coin) {
+      const counts = this.detailsFor(sheet).counters;
+      counts[item.coin] = (counts[item.coin] ?? 0) + quantity;
+      return;
+    }
+    const inventory = sheet.inventory ??= [];
+    const index = inventory.findIndex(entry => entry.name === item.name && entry.grams === item.grams);
+    if (index < 0) inventory.push({ name: item.name, grams: item.grams, id: randomUUID(), quantity });
+    else {
+      inventory[index].quantity += quantity;
+      if (!inventory[index].quantity) inventory.splice(index, 1);
+    }
+  }
+
+  private removeGround(id: string): void {
+    this.table.groundItems = this.groundItems.filter(entry => entry.id !== id);
+    for (const token of this.table.tokens) if (token.handling?.item === id) delete token.handling;
+  }
+
+  private nearInventory(token: Token, other: { scene: string; x: number; y: number }, feet = 5): boolean {
+    if (!token.scene || token.scene !== other.scene) return false;
+    const scene = this.table.scenes.find(entry => entry.id === token.scene);
+    const width = scene?.calibration?.widthFeet ?? scene?.feet ?? 100;
+    const height = scene?.calibration?.heightFeet ?? scene?.feet ?? 100;
+    return Math.hypot((token.x - other.x) * width, (token.y - other.y) * height) <= feet + 1e-6;
+  }
+
+  private inventoryPlan(request: InventoryRequest) {
+    const token = this.table.tokens.find(entry => entry.id === request.token && entry.owner);
+    if (!token?.sheet) return { error: 'O personagem precisa estar ativo e ter uma ficha.' } as const;
+    const { action, quantity } = request;
+    const ground = this.groundItems.find(entry => entry.id === request.item);
+    const recipient = this.table.tokens.find(entry => entry.id === request.recipient && entry.owner && entry.id !== token.id);
+    const source = action === 'take' || action === 'push' || action === 'drag' || action === 'lift'
+      ? ground : carriedStacks(token.sheet).find(entry => entry.id === request.item);
+    if (action === 'release') return { token, apply: () => { delete token.handling; } };
+    if (!source || source.quantity < quantity) return { error: 'O item ou a quantidade já não está disponível.' } as const;
+    const sheet = token.sheet;
+    const equippedArmor = sheet.equippedArmor ?? sheet.creation?.armor ?? 'Sem armadura';
+    const equipped = source.name === sheet.weapon?.name || source.name === equippedArmor || source.name === 'Escudo' && sheet.details?.shield;
+    if ((action === 'give' || action === 'drop') && equipped && quantity >= source.quantity) {
+      return { error: 'Desequipe o item antes de entregar ou largar a última unidade.' } as const;
+    }
+    if (action === 'equip') {
+      const entry = this.classOf(sheet);
+      const weapon = catalogWeapon(source.name, sheet.scores[1] > sheet.scores[0] ? 1 : 0, entry?.english ?? '');
+      if (source.name !== 'Escudo' && !weapon && !Object.hasOwn(armorCatalog, source.name)) return { error: 'Este item não é uma arma, armadura ou escudo do catálogo.' } as const;
+      return { token, apply: () => {
+        const details = this.detailsFor(sheet);
+        if (weapon) sheet.weapon = sheet.weapon?.name === source.name ? undefined : weapon;
+        else if (source.name === 'Escudo') details.shield = !details.shield;
+        else sheet.equippedArmor = equippedArmor === source.name ? 'Sem armadura' : source.name;
+        if (!weapon) {
+          sheet.equippedArmor ??= equippedArmor;
+          this.refreshLevelStats(sheet, entry);
+        }
+      } };
+    }
+    if (ground && (!this.nearInventory(token, ground, groundInteractionFeet) || !this.inSight(token, { ...ground, owner: '', hidden: false })
+      || this.table.tokens.some(entry => entry.handling?.item === ground.id && entry !== token))) {
+      return { error: `O item precisa estar a até ${groundInteractionFeet} pés e livre para interação.` } as const;
+    }
+    if (action === 'give' && (!recipient?.sheet || !this.nearInventory(token, recipient))) {
+      return { error: 'O destinatário precisa estar a até 5 pés e ter uma ficha.' } as const;
+    }
+    if (action === 'drop' && !token.scene) return { error: 'É preciso estar em um mapa para largar o item.' } as const;
+    const manipulate = action === 'push' || action === 'drag' || action === 'lift';
+    if (manipulate && this.table.enforceWeight && source.grams * source.quantity > loadLimits(token.sheet).manipulate) {
+      return { error: 'O objeto ultrapassa o limite para empurrar, arrastar ou levantar.' } as const;
+    }
+    const destination = action === 'take' ? token.sheet : action === 'give' ? recipient?.sheet : undefined;
+    if (destination && this.table.enforceWeight && carriedGrams(destination) + source.grams * quantity > loadLimits(destination).carry) {
+      return { error: 'A carga resultante ultrapassa a capacidade do personagem. Reduza a quantidade ou mova o objeto separadamente.' } as const;
+    }
+    return { token, apply: () => {
+      if (manipulate && ground) {
+        token.handling = { item: ground.id, action };
+        ground.x = token.x; ground.y = token.y;
+      } else if (action === 'take' && ground) {
+        this.changeInventory(token.sheet!, source, quantity);
+        ground.quantity -= quantity;
+        if (!ground.quantity) this.removeGround(ground.id);
+      } else if (action === 'give' && recipient?.sheet) {
+        this.changeInventory(token.sheet!, source, -quantity);
+        this.changeInventory(recipient.sheet, source, quantity);
+      } else if (action === 'drop') {
+        this.changeInventory(token.sheet!, source, -quantity);
+        this.groundItems.push({ name: source.name, grams: source.grams, coin: source.coin, id: randomUUID(), scene: token.scene, x: token.x, y: token.y, quantity });
+      }
+    } };
+  }
+
+  private requestInventory(s: Session, msg: Extract<ClientMessage, { type: 'inventory:request' }>): void {
+    const token = this.table.tokens.find(entry => entry.id === msg.token);
+    if (!token?.owner || !this.canControl(s, token)) return this.deny(s);
+    if (!Object.hasOwn(inventoryActions, msg.action) || !Number.isInteger(msg.quantity) || msg.quantity < 1 || msg.quantity > 1_000_000) return;
+    const request: InventoryRequest = { id: randomUUID(), token: msg.token, action: msg.action, item: msg.item, recipient: msg.recipient, quantity: msg.quantity };
+    const plan = this.inventoryPlan(request);
+    if ('error' in plan) return this.send(s, { type: 'error', message: plan.error! });
+    if (s.role === 'gm' || request.action === 'release') plan.apply();
+    else {
+      if (this.inventoryRequests.some(entry => entry.token === token.id)) return this.send(s, { type: 'error', message: 'Já há um pedido aguardando o mestre.' });
+      this.inventoryRequests.push(request);
+    }
+    this.syncProgression();
+  }
+
+  private decideInventory(s: Session, id: string, approved: boolean): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const index = this.inventoryRequests.findIndex(entry => entry.id === id);
+    if (index < 0 || typeof approved !== 'boolean') return;
+    const request = this.inventoryRequests[index];
+    const plan = this.inventoryPlan(request);
+    if (approved && 'error' in plan) return this.send(s, { type: 'error', message: plan.error! });
+    if (approved && 'apply' in plan) plan.apply!();
+    this.inventoryRequests.splice(index, 1);
+    const token = this.table.tokens.find(entry => entry.id === request.token);
+    if (token) this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${inventoryActions[request.action]} · ${token.name}: pedido ${approved ? 'aprovado' : 'recusado'}.` }, ['gm', token.owner]);
+    this.syncProgression();
+  }
+
+  private rollAttributes(s: Session, id: string, reset = false): void {
+    const token = this.table.tokens.find(entry => entry.id === id);
+    if (!token?.owner || token.sheet || !this.canControl(s, token) || (reset ? s.role !== 'gm' : s.role !== 'player')) return this.deny(s);
+    if (reset) {
+      if (!token.attributeRolls?.length) return;
+      delete token.attributeRolls;
+    } else {
+      if (token.attributeRolls?.length) return;
+      token.attributeRolls = Array.from({ length: 6 }, () => {
+        const dice = Array.from({ length: 4 }, () => randomInt(1, 7));
+        return { dice, total: dice.reduce((sum, die) => sum + die, 0) - Math.min(...dice) };
+      });
+    }
+    const description = token.attributeRolls?.map(roll => `[${roll.dice.join(', ')}] → ${roll.total}`).join(' · ');
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: description
+      ? `${token.name} rolou atributos: ${description}.` : `O mestre liberou uma nova rolagem de atributos para ${token.name}.` }, ['gm', token.owner]);
+    this.syncProgression();
   }
 
   private adjustXp(s: Session, msg: Extract<ClientMessage, { type: 'xp:adjust' }>): void {
@@ -366,7 +573,7 @@ export class GameServer {
     const style = req.style ? choices.style : undefined;
     if (req.style && (!style || !fightingStyles.includes(style) || sheet.talents?.split(', ').includes(style))) return fail('Escolha um estilo de luta diferente dos já registrados.');
     const feat = req.asi || req.epic ? choices.feat : undefined;
-    const featList = req.epic ? ['Boon of Combat Prowess', 'Boon of Skill', 'Boon of Speed'] : originFeats;
+    const featList = req.epic ? epicFeats : originFeats;
     if (feat && (!featList.includes(feat) || feat !== 'Skilled' && sheet.talents?.split(', ').includes(feat))) return fail('Escolha um talento disponível.');
     const increases = (req.asi && !feat || req.epic) ? choices.increases : undefined;
     if ((req.asi && !feat || req.epic) && (!Array.isArray(increases) || increases.length !== 6
@@ -376,7 +583,7 @@ export class GameServer {
     const magic = req.spells || req.cantrips ? choices.magic : [];
     if (!Array.isArray(magic) || new Set(magic).size !== magic.length) return fail('Selecione as novas magias.');
     const known = new Set(sheet.magic ?? []);
-    const selected = magic.map(id => powers.find(power => power.id === id && !known.has(id)
+    const selected = magic.map(id => powers.find(power => power.id === id && !known.has(id) && !isArcanum(entry, power.circle ?? 0)
       && !grantedSubclassSpell(power.name, subclass, level) && canPrepare(power, sheet.className, level, subclass)));
     if (selected.some(power => !power) || selected.filter(power => power?.circle === 0).length !== req.cantrips
       || selected.filter(power => (power?.circle ?? 0) > 0).length !== req.spells) return fail(`Selecione ${req.cantrips} truque(s) e ${req.spells} magia(s) elegíveis.`);
@@ -394,7 +601,9 @@ export class GameServer {
       }
       prepared = choices.prepared;
     }
-    this.applyLevel(token, entry, level, { subclass, increases, expertise, style, feat, magic, spellbook, prepared, hpMode: choices.hpMode === 'rolled' ? 'rolled' : 'fixed' });
+    const arcanum = req.arcanum ? powers.find(power => power.id === choices.arcanum && power.circle === req.arcanum && canPrepare(power, sheet.className, level)) : undefined;
+    if (req.arcanum && !arcanum) return fail('Escolha a magia de Arcano Místico do círculo desbloqueado.');
+    this.applyLevel(token, entry, level, { subclass, increases, expertise, style, feat, magic: [...magic, ...(arcanum ? [arcanum.id] : [])], spellbook, prepared, hpMode: choices.hpMode === 'rolled' ? 'rolled' : 'fixed' });
     this.advanceFixedLevels(token);
     this.syncProgression();
   }
@@ -446,7 +655,9 @@ export class GameServer {
       const tough = sheet.talents?.split(', ').includes('Tough');
       const dwarf = ['anao', 'dwarf'].includes(ruleName(sheet.species));
       const fallback = Math.max(1, (entry?.hitDie ?? 8) / 2 + 1 + abilityModifier(sheet.scores[2])) + Number(dwarf) + (tough ? 2 : 0);
-      sheet.maxHp = Math.max(1, sheet.maxHp - (step?.hpGain ?? fallback));
+      const hpLoss = step?.hpGain ?? (entry && sheet.creation?.advances
+        ? this.undoStartingLevel(sheet, entry, dwarf) : fallback);
+      sheet.maxHp = Math.max(1, sheet.maxHp - hpLoss);
       sheet.level--;
     }
     sheet.hp = Math.min(sheet.hp, sheet.maxHp);
@@ -456,15 +667,44 @@ export class GameServer {
     this.refreshLevelStats(sheet, entry);
   }
 
+  private undoStartingLevel(sheet: NonNullable<Token['sheet']>, entry: ClassEntry, dwarf: boolean): number {
+    const choice = sheet.creation!;
+    const level = sheet.level;
+    const before = startingAdvancement(choice, sheet.background, entry.english, level);
+    const after = startingAdvancement(choice, sheet.background, entry.english, level - 1);
+    const hp = (at: number, constitution: number, tough: boolean) =>
+      initialHp(entry.hitDie ?? 8, at, constitution, dwarf, tough)
+        + (at >= 3 && choice.subclass === 'Draconic Sorcery' ? at : 0);
+    const existing = (sheet.talents ?? '').split(', ').filter(Boolean);
+    const startingFeats = [...after.feats];
+    const remove = (feat: string) => {
+      const index = existing.lastIndexOf(feat);
+      if (index >= 0) existing.splice(index, 1);
+    };
+    for (const feat of before.feats) {
+      const remaining = startingFeats.indexOf(feat);
+      if (remaining < 0) remove(feat);
+      else startingFeats.splice(remaining, 1);
+    }
+    if (level === 7 && choice.additionalStyle) { remove(choice.additionalStyle); delete choice.additionalStyle; }
+    if (level === 2 && ['Paladin', 'Ranger'].includes(entry.english)) { remove(choice.fightingStyle); choice.fightingStyle = ''; }
+    const oldCon = sheet.scores[2];
+    sheet.scores = sheet.scores.map((value, index) => value - before.scores[index] + after.scores[index]);
+    sheet.talents = existing.join(', ');
+    delete choice.advances?.[level];
+    return hp(level, oldCon, before.feats.includes('Tough')) - hp(level - 1, sheet.scores[2], after.feats.includes('Tough'));
+  }
+
   private refreshLevelStats(sheet: NonNullable<Token['sheet']>, entry: ClassEntry | undefined): void {
     const details = this.detailsFor(sheet);
     details.slots = spellSlots(entry, sheet.level, details.notes.subclass ?? '').map((total, index) =>
       ({ total, spent: Math.min(total, details.slots[index]?.spent ?? 0) }));
     details.counters.hitDiceSpent = Math.min(sheet.level, details.counters.hitDiceSpent ?? 0);
-    if (entry && sheet.creation) {
+    if (entry && (sheet.creation || sheet.equippedArmor)) {
       const species = reference.species.find(entry => [entry.name, entry.english].some(name => ruleName(name) === ruleName(sheet.species)))?.english.toLowerCase() ?? ruleName(sheet.species);
-      sheet.speed = startingSpeed(species, entry.english, sheet.level, sheet.creation.armor, details.shield);
-      sheet.armor = armorClass(sheet.scores, sheet.creation.armor, details.shield, entry.english, sheet.talents?.split(', ').includes('Defense') ?? false, details.notes.subclass);
+      const armor = sheet.equippedArmor ?? sheet.creation?.armor ?? 'Sem armadura';
+      if (sheet.creation) sheet.speed = startingSpeed(species, entry.english, sheet.level, armor, details.shield);
+      sheet.armor = armorClass(sheet.scores, armor, details.shield, entry.english, sheet.talents?.split(', ').includes('Defense') ?? false, details.notes.subclass);
     }
   }
   private get characterRequests(): string[] { return this.store.data.characterRequests ??= []; }
@@ -519,6 +759,7 @@ export class GameServer {
     }
     for (const token of active) if (token !== selected) {
       this.clearTurnActor(token);
+      delete token.handling;
       this.archivedCharacters.push(token);
     }
     this.table.tokens = this.table.tokens.filter(token => token.owner !== s.userId || token === selected);
@@ -554,20 +795,29 @@ export class GameServer {
       }));
       return this.send(s, { type: 'table', table: { ...table, scenes: withImages(table.scenes), perception,
         archivedCharacters: this.archivedCharacters,
-        tokens: table.tokens.map(token => ({ ...token, ...this.visionRanges(token),
+        tokens: table.tokens.map(token => ({ ...token, effectiveSpeed: this.effectiveSpeed(token), ...this.visionRanges(token),
           effectiveDarkvisionFeet: this.darkvisionFeet(token), monster: monsterForDisplay(getMonster(token.monsterId)) })) } });
     }
     const scene = table.assignments[s.userId!] || table.defaultScene;
     this.send(s, { type: 'table', table: {
       level: table.level, defaultScene: scene, assignments: {},
+      enforceWeight: table.enforceWeight,
+      starterPackEnabled: table.starterPackEnabled,
+      inventoryRequests: this.inventoryRequests.filter(request => table.tokens.some(token => token.id === request.token && token.owner === s.userId)),
+      groundItems: this.groundItems.filter(item => item.scene === scene && table.tokens.some(token => token.owner === s.userId
+        && this.inSight(token, { ...item, name: item.name, owner: '', hidden: false }))),
       scenes: withImages(table.scenes.filter(entry => entry.id === scene)).map(entry => {
         const actor = table.tokens.find(token => token.id === entry.turn?.actor);
         return { ...entry, initiative: undefined, turn: entry.turn && {
-          inProgress: entry.turn.inProgress, actor: actor && this.visibleToPlayer(s, actor) ? actor.id : null,
+          inProgress: entry.turn.inProgress, version: entry.turn.version, actor: actor && this.visibleToPlayer(s, actor) ? actor.id : null,
         } };
       }),
       tokens: table.tokens.filter(token => token.scene === scene && this.visibleToPlayer(s, token))
         .map(token => ({ ...token, sheet: token.owner === s.userId ? token.sheet : undefined,
+          lastSpellSlotTurn: token.owner === s.userId ? token.lastSpellSlotTurn : undefined,
+          handling: token.owner === s.userId ? token.handling : undefined,
+          effectiveSpeed: token.owner === s.userId ? this.effectiveSpeed(token) : undefined,
+          attributeRolls: token.owner === s.userId ? token.attributeRolls : undefined,
           vision: token.owner === s.userId ? token.vision : undefined,
           darkvisionFeet: undefined,
           effectiveDarkvisionFeet: token.owner === s.userId ? this.darkvisionFeet(token) : undefined,
@@ -607,8 +857,8 @@ export class GameServer {
         if (!sceneExists(action.id)) return;
         const remaining = table.scenes.filter(scene => scene.id !== action.id);
         const destination = table.defaultScene !== action.id ? table.defaultScene : remaining[0]?.id ?? '';
-        if (!destination && table.tokens.some(token => token.scene === action.id && token.owner)) {
-          return this.send(s, { type: 'error', message: 'Adicione outro mapa antes de excluir este. Há personagens de jogadores nele.' });
+        if (!destination && (table.tokens.some(token => token.scene === action.id && token.owner) || this.groundItems.some(item => item.scene === action.id))) {
+          return this.send(s, { type: 'error', message: 'Adicione outro mapa antes de excluir este. Há personagens ou itens nele.' });
         }
         table.scenes = remaining;
         table.defaultScene = destination;
@@ -617,8 +867,9 @@ export class GameServer {
         }
         table.tokens = table.tokens.filter(token => token.scene !== action.id || token.owner);
         for (const token of [...table.tokens, ...this.archivedCharacters]) {
-          if (token.scene === action.id) Object.assign(token, { scene: destination, x: .5, y: .5, movementSpent: 0 });
+          if (token.scene === action.id) Object.assign(token, { scene: destination, x: .5, y: .5, movementSpent: 0, handling: undefined });
         }
+        for (const item of this.groundItems) if (item.scene === action.id) Object.assign(item, { scene: destination, x: .5, y: .5 });
         for (const session of this.sessions) session.images.delete(action.id);
         break;
       }
@@ -713,6 +964,7 @@ export class GameServer {
         }
         for (const token of table.tokens) {
           if (token.owner && (everyone || targets.has(token.owner))) {
+            delete token.handling;
             if (token.scene !== action.scene) this.clearTurnActor(token);
             const spent = token.scene === action.scene ? token.movementSpent : 0;
             Object.assign(token, { scene: action.scene, x: action.x, y: action.y, movementSpent: spent });
@@ -745,6 +997,7 @@ export class GameServer {
         if (action.kind === 'remove') {
           this.clearTurnActor(token);
           table.tokens = table.tokens.filter(entry => entry !== token);
+          table.inventoryRequests = this.inventoryRequests.filter(request => request.token !== token.id && request.recipient !== token.id);
         }
         else if (action.kind === 'visibility') token.hidden = action.hidden === true;
         else if (action.kind === 'perception') {
@@ -790,17 +1043,24 @@ export class GameServer {
           if (s.role === 'player') {
             const english = characterClass?.english ?? '';
             const subclassOptions = effectiveLevel >= 3 ? [...new Set(characterClass?.abilities.flatMap(entry => entry.subclass ? [entry.subclass] : []))] : [];
-            const error = creationError(choice!, background, english, effectiveLevel, [...skills.keys()], characterSpecies, subclassOptions);
+            const error = creationError(choice!, background, english, effectiveLevel, [...skills.keys()], characterSpecies, subclassOptions, token.attributeRolls);
             if (error || !choice) return this.send(s, { type: 'error', message: error || 'Complete as escolhas de criação.' });
             if (sheet.alignment && !alignments.includes(sheet.alignment)) return this.send(s, { type: 'error', message: 'Escolha um alinhamento da lista ou deixe em branco.' });
             const origin = backgrounds[background], training = classTraining[english];
-            finalScores = choice.baseScores.map((value, index) => value + choice.increases[index]);
-            finalHp = finalMaxHp = initialHp(characterClass?.hitDie ?? 8, effectiveLevel, finalScores[2], characterSpecies === 'dwarf', origin.feat === 'Tough' || choice.speciesFeat === 'Tough')
+            const advancement = startingAdvancement(choice, background, english, effectiveLevel);
+            if (advancement.steps.some(step => !step.valid)) return this.send(s, { type: 'error', message: 'Complete as escolhas dos níveis anteriores.' });
+            const extraStyle = additionalStyleAtStart(english, effectiveLevel, choice.subclass);
+            if (extraStyle && (!choice.additionalStyle || choice.additionalStyle === choice.fightingStyle || !fightingStyles.includes(choice.additionalStyle))) {
+              return this.send(s, { type: 'error', message: 'Escolha um segundo estilo de luta para o Campeão.' });
+            }
+            if (!extraStyle) delete choice.additionalStyle;
+            finalScores = advancement.scores;
+            finalHp = finalMaxHp = initialHp(characterClass?.hitDie ?? 8, effectiveLevel, finalScores[2], characterSpecies === 'dwarf', advancement.feats.includes('Tough'))
               + (choice.subclass === 'Draconic Sorcery' ? effectiveLevel : 0);
-            finalArmor = armorClass(finalScores, choice.armor, details.shield, english, choice.fightingStyle === 'Defense', choice.subclass);
+            finalArmor = armorClass(finalScores, choice.armor, details.shield, english, [choice.fightingStyle, choice.additionalStyle].includes('Defense'), choice.subclass);
             proficientSkills = [...origin.skills, ...choice.classSkills, choice.speciesSkill].filter(Boolean).join(', ');
             languages = ['Comum', ...choice.languages, ...(english === 'Rogue' ? ['Gíria dos Ladrões'] : english === 'Druid' ? ['Druídico'] : [])].join(', ');
-            talents = [origin.feat, choice.speciesFeat, choice.fightingStyle].filter(Boolean).join(', ');
+            talents = [...advancement.feats, choice.fightingStyle, choice.additionalStyle].filter(Boolean).join(', ');
             details.notes.subclass = choice.subclass;
             details.notes.saveProficiencies = training.saves.map(index => abilityNames[index]).join(', ');
             details.notes.armorTraining = [['L', 'Leves'], ['M', 'Médias'], ['H', 'Pesadas'], ['+', 'Escudos']]
@@ -815,11 +1075,33 @@ export class GameServer {
             && (grantedSubclassSpell(power.name, details.notes.subclass, effectiveLevel)
               || Array.isArray(sheet.magic) && sheet.magic.includes(power.id))).map(power => power.id);
           const previousSheet = token.sheet;
+          const allowedSizes = startingSizes(species);
+          const size = choice ? choice.size ?? allowedSizes.at(-1)
+            : typeof sheet.size === 'string' && Object.hasOwn(creatureSizes, sheet.size) ? sheet.size as NonNullable<Token['sheet']>['size'] : previousSheet?.size;
+          if (choice && !allowedSizes.some(entry => entry === size)) return this.send(s, { type: 'error', message: 'Escolha um tamanho disponível para a espécie.' });
+          if (choice?.startingPack && table.starterPackEnabled === false) return this.send(s, { type: 'error', message: 'O mestre desativou o kit inicial da campanha.' });
+          if (choice?.startingPack && choice.startingGold) return this.send(s, { type: 'error', message: 'Escolha um único benefício de equipamento inicial.' });
+          const startingWeapon = choice && weapon ? catalogWeapon(weapon.name, weapon.ability, characterClass?.english ?? '') : undefined;
+          if (choice && weapon && !startingWeapon) return this.send(s, { type: 'error', message: 'Escolha uma arma do catálogo.' });
+          const inventory = choice
+            ? starterItems(choice.armor, startingWeapon?.name ?? '', details.shield, choice.startingPack === true).map(item => ({ ...item, id: randomUUID() }))
+            : previousSheet?.inventory;
+          if (choice) {
+            for (const coin of ['cp', 'sp', 'ep', 'gp', 'pp']) details.counters[coin] = coin === 'gp' && choice.startingGold === true ? 50 : 0;
+            if (table.enforceWeight && carriedGrams({ inventory, details }) > loadLimits({ scores: finalScores, size, species }).carry) {
+              return this.send(s, { type: 'error', message: 'O equipamento inicial está acima da capacidade de carga.' });
+            }
+          }
           let spellbook = previousSheet?.spellbook;
           if (choice) {
             const [cantrips, prepared] = spellLimits(characterClass, effectiveLevel, details.notes.subclass);
             const selected = powers.filter(power => magic.includes(power.id) && !grantedSubclassSpell(power.name, details.notes.subclass, effectiveLevel));
-            if (selected.filter(power => power.circle === 0).length !== cantrips || selected.filter(power => power.circle! > 0).length !== prepared) {
+            const arcana = selected.filter(power => isArcanum(characterClass, power.circle ?? 0));
+            if (characterClass?.english === 'Warlock' && [6, 7, 8, 9].some(circle =>
+              arcana.filter(power => power.circle === circle).length !== Number(effectiveLevel >= 11 + (circle - 6) * 2))) {
+              return this.send(s, { type: 'error', message: 'Escolha uma magia de Arcano Místico para cada círculo desbloqueado.' });
+            }
+            if (selected.filter(power => power.circle === 0).length !== cantrips || selected.filter(power => power.circle! > 0).length - arcana.length !== prepared) {
               return this.send(s, { type: 'error', message: `Escolha ${cantrips} truque(s) e ${prepared} magia(s) preparadas.` });
             }
             if (characterClass?.english === 'Wizard') {
@@ -836,9 +1118,9 @@ export class GameServer {
             skills: proficientSkills, talents, creation: choice ?? token.sheet?.creation, magic, spellbook, details, hp: finalHp, maxHp: finalMaxHp, armor: finalArmor,
             progression: token.owner ? previousSheet?.progression ?? { xp: Math.max(details.counters.xp, xpThresholds[effectiveLevel - 1]) } : undefined,
             speed: s.role === 'gm' ? speed : startingSpeed(characterSpecies, characterClass?.english ?? '', effectiveLevel, choice?.armor ?? '', details.shield),
-            scores: finalScores, className: className.slice(0, 80),
+            scores: finalScores, className: className.slice(0, 80), size, inventory, equippedArmor: choice?.armor ?? previousSheet?.equippedArmor,
             species: species.slice(0, 80), background: background.slice(0, 80), notes: notes.slice(0, 5000),
-            weapon: weapon && (s.role === 'player' ? catalogWeapon(weapon.name, weapon.ability, characterClass?.english ?? '')
+            weapon: weapon && (s.role === 'player' ? startingWeapon
               : { name: weapon.name.trim().slice(0, 80), ability: weapon.ability,
                 dice: weapon.dice.trim(), proficient: weapon.proficient === true }) };
           token.name = token.sheet.characterName || token.name;
@@ -851,6 +1133,7 @@ export class GameServer {
               delete progress.approved;
             }
             details.counters.xp = progress.xp;
+            for (const key of magicCounters) details.counters[key] = previousSheet?.details?.counters[key] ?? 0;
             if (arcaneSubclass(details.notes.subclass)) details.slots = spellSlots(characterClass, effectiveLevel, details.notes.subclass)
               .map((total, index) => ({ total, spent: Math.min(total, details.slots[index]?.spent ?? 0) }));
           }
@@ -866,8 +1149,8 @@ export class GameServer {
           if (turn && (!turn.inProgress || turn.actor !== token.id)) {
             return this.send(s, { type: 'error', message: 'Só o participante do turno atual pode se deslocar.' });
           }
-          if (turn || s.role === 'player') {
-            const speed = token.sheet?.speed ?? 0;
+          if (turn || s.role === 'player' || table.enforceWeight && (token.owner || token.handling)) {
+            const speed = this.effectiveSpeed(token);
             const spent = turn ? token.movementSpent ?? 0 : 0;
             const width = scene?.calibration?.widthFeet ?? scene?.feet ?? 100;
             const height = scene?.calibration?.heightFeet ?? scene?.feet ?? 100;
@@ -878,6 +1161,8 @@ export class GameServer {
             if (turn) token.movementSpent = spent + distance;
           }
           Object.assign(token, { x: action.x, y: action.y });
+          const handled = this.groundItems.find(item => item.id === token.handling?.item && item.scene === token.scene);
+          if (handled) Object.assign(handled, { x: action.x, y: action.y });
         }
         break;
       }
@@ -1071,27 +1356,85 @@ export class GameServer {
   private rollPower(s: Session, msg: Extract<ClientMessage, { type: 'power:use' }>): void {
     const token = this.table.tokens.find(entry => entry.id === msg.id);
     if (!token?.sheet || !this.canControl(s, token)) return this.deny(s);
-    const result = usePower(token.sheet, msg.power);
-    if (!result) return this.deny(s);
-    const details = token.sheet.details ?? this.sheetDetails(undefined, token.sheet.className, token.sheet.level);
+    const sheet = token.sheet;
+    const entry = this.classOf(sheet);
     const spell = powers.find(power => power.id === msg.power && power.spell);
-    const pact = ruleName(token.sheet.className) === 'bruxo';
-    const slot = spell?.circle ? details.slots.find((entry, index) =>
-      (pact ? index + 1 >= spell.circle! : index + 1 === spell.circle) && entry.spent < entry.total) : undefined;
-    if (spell?.circle && !slot && !(ruleName(token.sheet.className) === 'bruxo' && spell.circle >= 6)) {
-      return this.send(s, { type: 'error', message: 'Nenhum espaço de magia compatível está disponível.' });
+    const cast = spell && availableCasts(sheet, entry, spell).find(option => isMatchingCast(option, msg.cast));
+    if (spell && !cast) return this.send(s, { type: 'error', message: 'A forma escolhida para conjurar não está disponível. Confira a preparação e os espaços restantes.' });
+    const turn = this.table.scenes.find(scene => scene.id === token.scene)?.turn;
+    const turnVersion = turn?.inProgress ? turn.version : undefined;
+    if (cast?.mode === 'slot' && turnVersion && token.lastSpellSlotTurn === turnVersion) {
+      return this.send(s, { type: 'error', message: 'Você já gastou um espaço para conjurar neste turno.' });
     }
+    const result = usePower(sheet, msg.power, cast && 'circle' in cast ? cast.circle : undefined, cast?.mode === 'ritual');
+    if (!result) return this.deny(s);
+    const details = this.detailsFor(sheet);
+    let spent = false;
+    let label = '';
+    if (cast && 'circle' in cast) {
+      label = cast.mode === 'arcanum' ? `Arcano Místico de ${cast.circle}º círculo`
+        : `${entry?.english === 'Warlock' ? 'Magia de Pacto' : 'Espaço'} de ${cast.circle}º círculo`;
+      if (cast.mode === 'slot') {
+        const old = details.slots[cast.circle - 1];
+        details.slots[cast.circle - 1] = { total: spellSlots(entry, sheet.level, details.notes.subclass ?? '')[cast.circle - 1], spent: (old?.spent ?? 0) + 1 };
+        token.lastSpellSlotTurn = turnVersion;
+      } else details.counters['arcanum' + cast.circle] = 1;
+      spent = true;
+    } else if (cast?.mode === 'ritual') label = 'Ritual · +10 minutos · sem gastar espaço';
+    else if (cast?.mode === 'cantrip') label = 'Truque · sem gastar espaço';
     if (msg.power === 'second-wind') {
-      const spent = details.counters.secondWindSpent ?? 0;
-      if (spent >= secondWindUses(token.sheet.level)) return this.send(s, { type: 'error', message: 'Você já gastou todos os usos de Second Wind.' });
-      details.counters.secondWindSpent = spent + 1;
+      const used = details.counters.secondWindSpent ?? 0;
+      if (used >= secondWindUses(sheet.level)) return this.send(s, { type: 'error', message: 'Você já gastou todos os usos de Second Wind.' });
+      details.counters.secondWindSpent = used + 1;
+      spent = true;
     }
-    if (slot) slot.spent++;
-    token.sheet.details = details;
-    this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(), text: result });
-    if (slot || msg.power === 'second-wind') {
+    this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(), text: label ? `${result} [${label}]` : result });
+    if (spent) {
       for (const session of this.sessions) if (session.userId) this.sendTable(session);
     }
+  }
+
+  private restMagic(s: Session, msg: Extract<ClientMessage, { type: 'magic:rest' }>): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const token = this.characters.find(entry => entry.id === msg.id);
+    if (!token?.sheet || !['short', 'long'].includes(msg.rest)) return;
+    const sheet = token.sheet;
+    const entry = this.classOf(sheet);
+    const details = this.detailsFor(sheet);
+    const counters = details.counters;
+    const recovery = msg.recovery ?? [];
+    if (!Array.isArray(recovery) || recovery.length > 9) return;
+    if (recovery.length) {
+      const eligible = entry?.english === 'Wizard' || details.notes.subclass === 'Circle of the Land' && sheet.level >= 6;
+      const valid = msg.rest === 'short' && eligible && !counters.slotRecovery
+        && recovery.every(circle => Number.isInteger(circle) && circle >= 1 && circle <= 5)
+        && recovery.reduce((sum, circle) => sum + circle, 0) <= Math.ceil(sheet.level / 2)
+        && recovery.every(circle => recovery.filter(value => value === circle).length <= (details.slots[circle - 1]?.spent ?? 0));
+      if (!valid) return this.send(s, { type: 'error', message: 'Recuperação inválida. Escolha somente espaços gastos até o 5º círculo, respeitando metade do nível, arredondada para cima.' });
+      for (const circle of recovery) details.slots[circle - 1].spent--;
+      counters.slotRecovery = 1;
+    }
+    if (msg.rest === 'long' || entry?.english === 'Warlock') details.slots.forEach(slot => { slot.spent = 0; });
+    if (msg.rest === 'long') for (const key of magicCounters) counters[key] = 0;
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${token.name} concluiu um Descanso ${msg.rest === 'long' ? 'Longo' : 'Curto'} para recuperação de magia.` }, ['gm', token.owner]);
+    this.syncProgression();
+  }
+
+  private magicalCunning(s: Session, id: string): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const token = this.characters.find(character => character.id === id);
+    const sheet = token?.sheet;
+    if (!sheet || ruleName(sheet.className) !== 'bruxo' || sheet.level < 2) return;
+    const entry = this.classOf(sheet);
+    const details = this.detailsFor(sheet);
+    const index = (entry?.rows[sheet.level - 1]?.pactCircle ?? 0) - 1;
+    const slot = details.slots[index];
+    if (details.counters.magicalCunning || !slot?.spent) return this.send(s, { type: 'error', message: 'Astúcia Mágica indisponível ou sem espaços de pacto gastos.' });
+    const recovered = Math.min(slot.spent, sheet.level >= 20 ? slot.total : Math.ceil(slot.total / 2));
+    slot.spent -= recovered;
+    details.counters.magicalCunning = 1;
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${token.name} concluiu o rito de 1 minuto de Astúcia Mágica e recuperou ${recovered} espaço(s) de pacto.` }, ['gm', token.owner]);
+    this.syncProgression();
   }
 
   private rollSkill(s: Session, msg: Extract<ClientMessage, { type: 'skill:roll' }>): void {
@@ -1102,7 +1445,7 @@ export class GameServer {
     const modifier = this.skillBonus(sheet, skill);
     const die = randomInt(1, 21);
     this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(),
-      text: `${skill.name}: d20 (${die}) ${modifier >= 0 ? '+' : '−'} ${Math.abs(modifier)} = ${die + modifier}.` });
+      text: `${skill.legacy}: d20 (${die}) ${modifier >= 0 ? '+' : '−'} ${Math.abs(modifier)} = ${die + modifier}.` });
   }
 
   private skillBonus(sheet: NonNullable<Token['sheet']>, skill: { name: string; legacy: string; ability: number }): number {
@@ -1145,8 +1488,9 @@ export class GameServer {
       ? Math.max(0, Math.min(max, value)) : 0;
     const textFields = ['subclass', 'size', 'saveProficiencies', 'armorTraining', 'weapons', 'tools', 'traits',
       'appearance', 'story', 'equipment', 'attunement', 'spellAbility'];
-    const numberFields = ['xp', 'tempHp', 'hitDiceSpent', 'deathSuccess', 'deathFailure', 'secondWindSpent', 'cp', 'sp', 'ep', 'gp', 'pp'];
-    const progress = reference.classes.find(entry => ruleName(entry.name) === ruleName(className))?.rows[level - 1];
+    const numberFields = ['xp', 'tempHp', 'hitDiceSpent', 'deathSuccess', 'deathFailure', 'secondWindSpent', 'cp', 'sp', 'ep', 'gp', 'pp', ...magicCounters];
+    const classEntry = reference.classes.find(entry => ruleName(entry.name) === ruleName(className));
+    const totals = spellSlots(classEntry, level, typeof notes.subclass === 'string' ? notes.subclass : '');
     const rawSlots: unknown[] = Array.isArray(details.slots) ? details.slots : [];
     return {
       notes: Object.fromEntries(textFields.map(key => [key, typeof notes[key] === 'string' ? notes[key].slice(0, 2000) : ''])),
@@ -1154,7 +1498,7 @@ export class GameServer {
         key.startsWith('death') ? 3 : key === 'hitDiceSpent' ? level : key === 'secondWindSpent' ? secondWindUses(level) : 9_999_999)])),
       inspiration: details.inspiration === true, shield: details.shield === true,
       slots: Array.from({ length: 9 }, (_, index) => {
-        const total = progress?.slots[index] ?? (progress?.pactCircle === index + 1 ? progress.pactSlots ?? 0 : 0);
+        const total = totals[index];
         const slot = rawSlots[index];
         return { total, spent: isObj(slot) ? number(slot.spent, total) : 0 };
       }),

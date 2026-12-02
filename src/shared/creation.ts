@@ -15,6 +15,11 @@ export interface CreationChoices {
   method: 'standard' | 'point-buy' | 'manual';
   subclass: string;
   speciesFeat?: string;
+  advances?: Record<number, string>;
+  additionalStyle?: string;
+  startingPack?: boolean;
+  startingGold?: boolean;
+  size?: 'small' | 'medium';
 }
 
 export const fightingStyles = ['Archery', 'Blind Fighting', 'Defense', 'Dueling', 'Great Weapon Fighting', 'Interception', 'Protection', 'Thrown Weapon Fighting', 'Two-Weapon Fighting', 'Unarmed Fighting'];
@@ -121,6 +126,11 @@ export function armorClass(scores: number[], armorName: string, shield: boolean,
 }
 
 export const pointCosts = [0, 1, 2, 3, 4, 5, 7, 9];
+export const pointBudget = 27;
+export const scorePoolMatches = (scores: number[], pool: number[]) =>
+  scores.length === pool.length && [...scores].sort((a, b) => a - b).join() === [...pool].sort((a, b) => a - b).join();
+export const pointsSpent = (scores: number[]) => scores.reduce((sum, score) => sum + (pointCosts[score - 8] ?? 0), 0);
+export interface AttributeRoll { dice: number[]; total: number }
 export const increaseChoices = (name: string): { label: string; values: number[] }[] => {
   const allowed = backgrounds[name]?.abilities ?? [];
   const make = (indices: number[]) => abilityNames.map((_, index) => indices.filter(value => value === index).length);
@@ -133,7 +143,7 @@ export const increaseChoices = (name: string): { label: string; values: number[]
 export const speciesSkills = (name: string, all: string[]): string[] => ['elf', 'drow', 'elfo drow', 'wood elf', 'elfo da floresta'].includes(name)
   ? ['Insight', 'Perception', 'Survival'] : ['human', 'humano'].includes(name) ? all : [];
 
-export function creationIssues(choice: CreationChoices, background: string, englishClass: string, level: number, all: string[], species: string, subclasses: string[]): { field: string; message: string }[] {
+export function creationIssues(choice: CreationChoices, background: string, englishClass: string, level: number, all: string[], species: string, subclasses: string[], rolls: AttributeRoll[] = []): { field: string; message: string }[] {
   const issues: { field: string; message: string }[] = [];
   const add = (field: string, message: string) => issues.push({ field, message });
   const origin = backgrounds[background];
@@ -141,12 +151,14 @@ export function creationIssues(choice: CreationChoices, background: string, engl
   if (!training) add('className', 'Escolha uma classe do catálogo.');
   if (!species) add('species', 'Escolha uma espécie do catálogo.');
   if (!origin) add('background', 'Escolha um antecedente do catálogo.');
-  if (!choice || !['standard', 'point-buy', 'manual'].includes(choice.method)
+  if (choice?.method === 'manual' && rolls.length !== 6) add('attribute-roll', 'Role os atributos na ficha antes de distribuí-los.');
+  else if (!choice || !['standard', 'point-buy', 'manual'].includes(choice.method)
     || !Array.isArray(choice.baseScores) || choice.baseScores.length !== 6
     || !choice.baseScores.every(value => Number.isInteger(value) && value >= 3 && value <= 18)) add('score0', 'Preencha os seis atributos base com valores de 3 a 18.');
-  else if (choice.method === 'standard' && [...choice.baseScores].sort((a, b) => b - a).join() !== standardScores.join()) add('score0', 'Distribua cada valor do conjunto padrão uma vez.');
+  else if (choice.method === 'manual' && !scorePoolMatches(choice.baseScores, rolls.map(roll => roll.total))) add('score0', 'Distribua os seis totais rolados, usando cada resultado uma vez.');
+  else if (choice.method === 'standard' && !scorePoolMatches(choice.baseScores, standardScores)) add('score0', 'Distribua cada valor do conjunto padrão uma vez.');
   else if (choice.method === 'point-buy' && (!choice.baseScores.every(value => value >= 8 && value <= 15)
-    || choice.baseScores.reduce((sum, value) => sum + pointCosts[value - 8], 0) > 27)) add('score0', 'Na compra de pontos, use valores de 8 a 15 e até 27 pontos.');
+    || pointsSpent(choice.baseScores) > pointBudget)) add('score0', 'Na compra de pontos, use valores de 8 a 15 e até 27 pontos.');
   if (!choice) return issues;
   if (origin && (!Array.isArray(choice.increases) || !increaseChoices(background).some(entry => entry.values.join() === choice.increases.join()))) add('increases', 'Escolha os aumentos de atributo do antecedente.');
   const valid = (selected: string[], allowed: string[], count: number) => Array.isArray(selected) && selected.length === count

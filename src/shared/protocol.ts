@@ -1,5 +1,5 @@
 // Contrato de rede entre host e clientes. Mudou algo aqui? Suba PROTOCOL_VERSION.
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 9;
 export const DEFAULT_PORT = 30500;
 
 export type Role = 'gm' | 'player';
@@ -46,6 +46,9 @@ export interface Scene {
   initiative?: Record<string, number>;
 }
 export interface Sheet {
+  inventory?: import('./inventory').ItemStack[];
+  equippedArmor?: string;
+  size?: import('./inventory').CreatureSize;
   characterName?: string;
   alignment?: string;
   languages?: string;
@@ -96,6 +99,9 @@ export interface Monster {
   actions: { section: string; name: string; description: string }[];
 }
 export interface Token {
+  lastSpellSlotTurn?: string;
+  handling?: { item: string; action: 'push' | 'drag' | 'lift' };
+  effectiveSpeed?: number;
   id: string;
   name: string;
   scene: string;
@@ -114,9 +120,14 @@ export interface Token {
   monsterId?: string;
   monster?: Monster;
   needsSheet?: boolean;
+  attributeRolls?: import('./creation').AttributeRoll[];
   defeated?: boolean;
 }
 export interface Table {
+  enforceWeight?: boolean;
+  starterPackEnabled?: boolean;
+  groundItems?: import('./inventory').GroundItem[];
+  inventoryRequests?: import('./inventory').InventoryRequest[];
   level: number;
   defaultScene: string;
   scenes: Scene[];
@@ -148,8 +159,15 @@ export type TableAction =
   | { kind: 'remove'; id: string };
 
 export type ClientMessage =
+  | { type: 'inventory:mode'; enforced: boolean; starterPack?: boolean }
+  | { type: 'inventory:edit'; id: string; item: import('./inventory').ItemSpec; quantity: number }
+  | { type: 'inventory:place'; scene: string; x: number; y: number; item: import('./inventory').ItemSpec; quantity: number }
+  | { type: 'inventory:remove'; id: string }
+  | ({ type: 'inventory:request' } & Omit<import('./inventory').InventoryRequest, 'id'>)
+  | { type: 'inventory:decide'; id: string; approved: boolean }
   | { type: 'hello'; protocol: number; name: string; userKey: string; gmToken?: string; recoveryCode?: string }
   | { type: 'recovery:issue'; userId: string }
+  | { type: 'attributes:roll' | 'attributes:reset'; id: string }
   | { type: 'xp:adjust'; id: string; amount: number; reason: string; confirmLoss?: boolean }
   | { type: 'xp:defeat'; id: string; recipients: string[]; lair?: boolean }
   | { type: 'level:approve'; id: string }
@@ -166,7 +184,9 @@ export type ClientMessage =
   | { type: 'check:roll'; id: string; bonus: number; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'ability:roll'; id: string; ability: number; proficiency: boolean; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'attack:roll'; id: string; target: string; mode: 'normal' | 'advantage' | 'disadvantage' }
-  | { type: 'power:use'; id: string; power: string }
+  | { type: 'power:use'; id: string; power: string; cast?: import('./progression').SpellCast }
+  | { type: 'magic:rest'; id: string; rest: 'short' | 'long'; recovery?: number[] }
+  | { type: 'magic:cunning'; id: string }
   | { type: 'skill:roll'; id: string; skill: string }
   | { type: 'monster:roll'; id: string; action: number; target: string }
   | { type: 'doc:upsert'; doc: VttDocument }
@@ -183,7 +203,7 @@ export type ServerMessage =
   | ChatMessage
   | { type: 'chat:clear' }
   | { type: 'table'; table: Table }
-  | { type: 'powers'; powers: Power[]; skills: string[]; skillDetails?: Record<string, string>; skillAliases?: Record<string, string>; reference: RulesReference }
+  | { type: 'powers'; powers: Power[]; skills: string[]; skillDetails?: Record<string, string>; skillAliases?: Record<string, string>; skillLabels?: Record<string, string>; reference: RulesReference }
   | { type: 'monsters'; monsters: Pick<Monster, 'id' | 'name' | 'cr' | 'armor' | 'hp'>[] }
   | { type: 'check'; id: string; name: string; bonus?: number }
   | { type: 'check:done'; id: string }
@@ -198,6 +218,7 @@ export interface Power {
   species?: string;
   minLevel: number;
   spell?: boolean;
+  ritual?: boolean;
   circle?: number;
   english?: string;
   levels?: Record<string, number>;

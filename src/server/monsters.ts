@@ -2,6 +2,9 @@ import { Monster, Sheet } from '../shared/protocol';
 import entries from './srd-monsters.json';
 import translations from './srd-monsters-pt-br.json';
 import { reviseDescription } from './pt-br';
+import { skills } from './rules';
+import { creatureSizes } from '../shared/inventory';
+import type { CreatureSize } from '../shared/inventory';
 
 const monsters = entries as Monster[];
 const byId = new Map(monsters.map(monster => [monster.id, monster]));
@@ -125,7 +128,11 @@ export function monsterForDisplay(monster?: Monster): Monster | undefined {
     if (key === 'Senses') senses = value;
     const title = fieldLabels[key];
     if (!title) return [];
-    return [`${title}: ${key === 'Skills' ? value : localizeStats(value)}`];
+    const localized = key === 'Skills' ? value.replace(/[A-Za-z ]+(?=\s+[+−-]\d)/g, name => {
+      const trimmed = name.trim();
+      return name.replace(trimmed, skills.get(trimmed)?.legacy ?? trimmed);
+    }) : localizeStats(value);
+    return [`${title}: ${localized}`];
   });
   const saves = ['Str', 'Dex', 'Con', 'Int', 'Wis', 'Cha'].map((attribute, index) => {
     const value = monster.saves[attribute];
@@ -149,6 +156,8 @@ export function monsterForDisplay(monster?: Monster): Monster | undefined {
 export function getMonster(id?: string): Monster | undefined { return id ? byId.get(id) : undefined; }
 
 export function monsterSheet(monster: Monster): Sheet {
+  const size = monster.kind.split(' ')[0].toLowerCase() as CreatureSize;
   return { level: 1, className: '', species: '', background: '', scores: [...monster.scores],
-    hp: monster.hp, maxHp: monster.hp, armor: monster.armor, speed: monster.speed, notes: '' };
+    hp: monster.hp, maxHp: monster.hp, armor: monster.armor, speed: monster.speed, notes: '',
+    size: Object.hasOwn(creatureSizes, size) ? size : undefined };
 }

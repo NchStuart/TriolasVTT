@@ -1,5 +1,6 @@
-import type { RulesReference, Sheet } from './protocol';
-import { expertiseCount } from './creation.js';
+import type { Power, RulesReference, Sheet } from './protocol';
+import { abilityNames, backgrounds, expertiseCount, originFeats } from './creation.js';
+import type { CreationChoices } from './creation.js';
 
 export const xpThresholds = [0, 300, 900, 2700, 6500, 14000, 23000, 34000, 48000, 64000,
   85000, 100000, 120000, 140000, 165000, 195000, 225000, 265000, 305000, 355000];
@@ -16,6 +17,7 @@ export interface LevelChoices {
   style?: string;
   hpMode?: 'fixed' | 'rolled';
   feat?: string;
+  arcanum?: string;
 }
 export interface LevelStep extends LevelChoices {
   level: number;
@@ -30,6 +32,30 @@ export interface Progression {
 }
 
 export const classSubclasses = (entry: ClassEntry) => [...new Set(entry.abilities.flatMap(feature => feature.subclass ? [feature.subclass] : []))];
+const subclassLabels: Record<string, string> = Object.assign(Object.create(null), {
+  'Path of the Berserker': 'Trilha do Berserker', 'Path of the Wild Heart': 'Trilha do Coração Selvagem',
+  'Path of the World Tree': 'Trilha da Árvore do Mundo', 'Path of the Zealot': 'Trilha do Fanático',
+  'College of Lore': 'Colégio do Conhecimento', 'College of Dance': 'Colégio da Dança',
+  'College of Glamour': 'Colégio do Glamour', 'College of Valor': 'Colégio da Bravura',
+  'Life Domain': 'Domínio da Vida', 'Light Domain': 'Domínio da Luz', 'Trickery Domain': 'Domínio da Trapaça', 'War Domain': 'Domínio da Guerra',
+  'Circle of the Land': 'Círculo da Terra', 'Circle of the Moon': 'Círculo da Lua', 'Circle of the Sea': 'Círculo do Mar', 'Circle of the Stars': 'Círculo das Estrelas',
+  Champion: 'Campeão', 'Battle Master': 'Mestre da Batalha', 'Eldritch Knight': 'Cavaleiro Místico', 'Psi Warrior': 'Combatente Psíquico',
+  'Warrior of the Open Hand': 'Combatente da Mão Espalmada', 'Warrior of Mercy': 'Combatente da Misericórdia',
+  'Warrior of Shadow': 'Combatente das Sombras', 'Warrior of the Elements': 'Combatente dos Elementos',
+  'Oath of Devotion': 'Juramento da Devoção', 'Oath of the Ancients': 'Juramento dos Anciões',
+  'Oath of Glory': 'Juramento da Glória', 'Oath of Vengeance': 'Juramento da Vingança',
+  Hunter: 'Caçador', 'Beast Master': 'Senhor das Feras', 'Fey Wanderer': 'Andarilho Feérico', 'Gloom Stalker': 'Vigilante das Sombras',
+  Thief: 'Ladrão', 'Arcane Trickster': 'Trapaceiro Arcano', Assassin: 'Assassino', Soulknife: 'Adaga Espiritual',
+  'Draconic Sorcery': 'Feitiçaria Dracônica', 'Aberrant Sorcery': 'Feitiçaria Aberrante',
+  'Clockwork Sorcery': 'Feitiçaria Mecânica', 'Wild Magic Sorcery': 'Feitiçaria Selvagem',
+  'Fiend Patron': 'Patrono Ínfero', 'Archfey Patron': 'Patrono Arquifada', 'Celestial Patron': 'Patrono Celestial',
+  'Great Old One Patron': 'Patrono Grande Antigo',
+  Evoker: 'Evocador', Abjurer: 'Abjurador', Diviner: 'Adivinhador', Illusionist: 'Ilusionista',
+});
+const subclassKey = (name: string) => name.trim().normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
+const subclassIds = new Map(Object.entries(subclassLabels).flatMap(([id, label]) => [[subclassKey(id), id], [subclassKey(label), id]]));
+export const canonicalSubclass = (name: string) => subclassIds.get(subclassKey(name)) ?? name.trim();
+export const subclassLabel = (name: string) => subclassLabels[canonicalSubclass(name)] ?? name;
 export const arcaneSubclass = (subclass: string) => subclass === 'Arcane Trickster' || subclass === 'Eldritch Knight';
 const subclassSpells: Record<string, Record<number, string>> = {
   'Arcane Trickster': { 3: 'Mage Hand' },
@@ -90,6 +116,28 @@ export function spellSlots(entry: ClassEntry | undefined, level: number, subclas
   return Array.from({ length: 9 }, (_, index) => arcaneSubclass(subclass) ? thirdSlots[level - 1]?.[index] ?? 0
     : row?.slots[index] ?? (row?.pactCircle === index + 1 ? row.pactSlots ?? 0 : 0));
 }
+export type SpellCast = { mode: 'slot'; circle: number } | { mode: 'arcanum'; circle: number } | { mode: 'cantrip' } | { mode: 'ritual' };
+export const isArcanum = (entry: ClassEntry | undefined, circle: number) => entry?.english === 'Warlock' && circle >= 6;
+export function availableCasts(sheet: Sheet, entry: ClassEntry | undefined, power: Power): SpellCast[] {
+  if (!power.spell) return [];
+  const circle = power.circle ?? 0;
+  const prepared = sheet.magic?.includes(power.id);
+  if (circle === 0) return prepared ? [{ mode: 'cantrip' }] : [];
+  const options: SpellCast[] = [];
+  if (prepared) {
+    if (isArcanum(entry, circle)) {
+      if (sheet.level >= 11 + (circle - 6) * 2 && !sheet.details?.counters['arcanum' + circle]) options.push({ mode: 'arcanum', circle });
+    } else {
+      spellSlots(entry, sheet.level, sheet.details?.notes.subclass ?? '').forEach((total, index) => {
+        if (index + 1 >= circle && total > (sheet.details?.slots[index]?.spent ?? 0)) options.push({ mode: 'slot', circle: index + 1 });
+      });
+    }
+  }
+  if (power.ritual && (prepared || entry?.english === 'Wizard' && sheet.spellbook?.includes(power.id))) options.push({ mode: 'ritual' });
+  return options;
+}
+export const isMatchingCast = (option: SpellCast, requested: SpellCast | undefined): boolean =>
+  option.mode === requested?.mode && (!('circle' in option) || 'circle' in requested && requested.circle === option.circle);
 export function spellLimits(entry: ClassEntry | undefined, level: number, subclass: string): [number, number] {
   if (!entry) return [0, 0];
   if (arcaneSubclass(subclass)) return level < 3 ? [0, 0] : [level >= 10 ? 3 : 2,
@@ -102,6 +150,42 @@ export function spellLimits(entry: ClassEntry | undefined, level: number, subcla
 }
 export const asiAt = (english: string, level: number) =>
   [4, 8, 12, 16].includes(level) || english === 'Fighter' && [6, 14].includes(level) || english === 'Rogue' && level === 10;
+export const epicFeats = ['Boon of Combat Prowess', 'Boon of Skill', 'Boon of Speed'];
+export const additionalStyleAtStart = (english: string, level: number, subclass: string) =>
+  english === 'Fighter' && level >= 7 && subclass === 'Champion';
+
+export function startingAdvancement(choice: CreationChoices, background: string, english: string, level: number) {
+  const scores = choice.baseScores.map((value, index) => value + choice.increases[index]);
+  const feats = [backgrounds[background]?.feat, choice.speciesFeat].filter((feat): feat is string => !!feat);
+  const steps: { level: number; options: { value: string; label: string }[]; valid: boolean }[] = [];
+  for (let step = 2; step <= level; step++) {
+    if (!asiAt(english, step) && step !== 19) continue;
+    const epic = step === 19;
+    const options: { value: string; label: string; feat?: string; increases?: number[] }[] = [];
+    if (!epic) {
+      for (const [index, name] of abilityNames.entries()) {
+        if (scores[index] + 2 <= 20) options.push({ value: 'asi:' + index, label: name + ' +2', increases: [index, index] });
+        for (let other = index + 1; other < abilityNames.length; other++) {
+          if (scores[index] < 20 && scores[other] < 20) {
+            options.push({ value: `asi:${index}:${other}`, label: `${name} +1 e ${abilityNames[other]} +1`, increases: [index, other] });
+          }
+        }
+      }
+    }
+    for (const feat of epic ? epicFeats : originFeats) {
+      if (feat !== 'Skilled' && feats.includes(feat)) continue;
+      if (!epic) options.push({ value: 'feat:' + feat, label: 'Talento · ' + feat, feat });
+      else for (const [index, name] of abilityNames.entries()) {
+        if (scores[index] < 30) options.push({ value: `feat:${feat}:${index}`, label: `${feat} · ${name} +1`, feat, increases: [index] });
+      }
+    }
+    const selected = options.find(option => option.value === choice.advances?.[step]);
+    if (selected?.feat) feats.push(selected.feat);
+    for (const index of selected?.increases ?? []) scores[index]++;
+    steps.push({ level: step, options, valid: !!selected });
+  }
+  return { scores, feats, steps };
+}
 export function progressionExpertise(sheet: Sheet): string[] {
   const expertise = sheet.progression?.steps?.at(-1)?.expertise ?? sheet.creation?.expertise ?? [];
   const key = sheet.className.toLowerCase().normalize('NFD').replace(/\p{Diacritic}/gu, '');
@@ -126,5 +210,6 @@ export function levelRequirements(sheet: Sheet, entry: ClassEntry, level: number
     spells: entry.english === 'Wizard' ? 0 : Math.max(0, newLimits[1] - oldLimits[1]),
     book: entry.english === 'Wizard' ? 2 : 0,
     prepared: entry.english === 'Wizard' ? newLimits[1] : 0,
+    arcanum: entry.english === 'Warlock' && [11, 13, 15, 17].includes(level) ? 6 + (level - 11) / 2 : 0,
   };
 }
