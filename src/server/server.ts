@@ -6,8 +6,11 @@ import {
 } from '../shared/protocol';
 import { redactFor } from '../shared/permissions';
 import { playerId, WorldStore } from './world';
-import { getMonster, monsterForDisplay, monsterIndex, monsterSheet } from './monsters';
-import { canPrepare, powers, reference, ruleName, skillDetails, skills, usePower, speciesDarkvision, speciesSpeed } from './rules';
+import { getMonster, monsterForDisplay, monsterIndex, monsterSheet, monsterXp } from './monsters';
+import { canPrepare, powers, reference, ruleName, skillDetails, skills, usePower, speciesDarkvision } from './rules';
+import { abilityNames, alignments, armorClass, backgrounds, catalogWeapon, classTraining, creationError, fightingStyles, initialHp, originFeats, secondWindUses, startingSpeed } from '../shared/creation';
+import { arcaneSubclass, classSubclasses, grantedSubclassSpell, initiativeBonus, levelRequirements, progressionExpertise, sheetXp, spellLimits, spellSlots, xpLevel, xpThresholds } from '../shared/progression';
+import type { ClassEntry, LevelChoices, LevelStep } from '../shared/progression';
 
 interface Session { ws: WebSocket; userId: string | null; role: Role | null; name: string; images: Set<string>; choosingCharacter?: boolean }
 
@@ -98,6 +101,11 @@ export class GameServer {
     if (msg.type === 'character:decide') return this.decideCharacter(s, msg.userId, msg.approved);
     if (s.choosingCharacter) return this.send(s, { type: 'error', message: 'Escolha um personagem para continuar.' });
     switch (msg.type) {
+      case 'xp:adjust': this.adjustXp(s, msg); break;
+      case 'xp:defeat': this.awardDefeat(s, msg); break;
+      case 'level:approve': this.approveLevel(s, msg.id); break;
+      case 'level:commit': this.commitLevel(s, msg.id, msg.level, msg.choices); break;
+      case 'feature:declare': this.declareFeature(s, msg.id, msg.feature, msg.target); break;
       case 'recovery:issue': this.issueRecoveryCode(s, msg.userId); break;
       case 'table': this.updateTable(s, msg.action); break;
       case 'roll': this.roll(s, msg); break;
@@ -215,7 +223,7 @@ export class GameServer {
     } else this.sendCharacterList(s);
     for (const session of this.sessions) if (session.userId) this.sendTable(session);
     for (const [id, check] of Object.entries(this.checks)) {
-      if (check.pending.includes(userId)) this.send(s, { type: 'check', id, name: check.name });
+      if (check.pending.includes(userId)) this.sendCheck(s, id, check);
     }
     this.broadcastUsers();
   }
@@ -238,6 +246,227 @@ export class GameServer {
   }
 
   private get archivedCharacters(): Token[] { return this.store.data.archivedCharacters ??= []; }
+  private get characters(): Token[] { return [...this.table.tokens, ...this.archivedCharacters].filter(token => token.owner && token.sheet); }
+
+  private syncProgression(): void {
+    this.store.save();
+    for (const session of this.sessions) if (session.userId) this.sendTable(session);
+  }
+
+  private adjustXp(s: Session, msg: Extract<ClientMessage, { type: 'xp:adjust' }>): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const token = this.characters.find(entry => entry.id === msg.id);
+    if (!token?.sheet || !Number.isSafeInteger(msg.amount) || !msg.amount || Math.abs(msg.amount) > 9_999_999) return;
+    const sheet = token.sheet;
+    const next = Math.max(0, Math.min(9_999_999, sheetXp(sheet) + msg.amount));
+    const level = xpLevel(next);
+    if (level < sheet.level && msg.confirmLoss !== true) {
+      return this.send(s, { type: 'error', message: `${token.name} cairia do nível ${sheet.level} para ${level}. Confirme a remoção para continuar.` });
+    }
+    this.setXp(token, next);
+    if (level < sheet.level) this.lowerLevel(token, level);
+    const reason = typeof msg.reason === 'string' ? msg.reason.trim().slice(0, 150) : '';
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(),
+      text: `${token.name}: ${next} XP${reason ? ' · ' + reason : ''}.` }, ['gm', token.owner]);
+    this.syncProgression();
+  }
+
+  private setXp(token: Token, xp: number): void {
+    const sheet = token.sheet!;
+    const progress = sheet.progression ??= { xp };
+    progress.xp = xp;
+    if (progress.approved !== undefined) progress.approved = Math.min(progress.approved, xpLevel(xp));
+    this.detailsFor(sheet).counters.xp = xp;
+  }
+
+  private awardDefeat(s: Session, msg: Extract<ClientMessage, { type: 'xp:defeat' }>): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const token = this.table.tokens.find(entry => entry.id === msg.id);
+    const monster = getMonster(token?.monsterId);
+    if (!token?.sheet || !monster || token.defeated || !Array.isArray(msg.recipients)) return;
+    const recipients = this.characters.filter(entry => msg.recipients.includes(entry.id));
+    const xp = monsterXp(monster.cr, msg.lair === true);
+    if (!recipients.length && xp > 0) return this.send(s, { type: 'error', message: 'Selecione quem participou da derrota.' });
+    token.defeated = true;
+    token.sheet.hp = 0;
+    this.clearTurnActor(token);
+    const share = recipients.length ? Math.floor(xp / recipients.length) : 0;
+    const remainder = recipients.length ? xp % recipients.length : 0;
+    for (const [index, character] of recipients.entries()) {
+      this.setXp(character, Math.min(9_999_999, sheetXp(character.sheet!) + share + Number(index < remainder)));
+    }
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${token.name} derrotado. ${xp} XP distribuídos${remainder ? ' com o resto dividido entre os primeiros da lista' : ''}.` },
+      ['gm', ...new Set(recipients.map(entry => entry.owner))]);
+    this.syncProgression();
+  }
+
+  private classOf(sheet: NonNullable<Token['sheet']>): ClassEntry | undefined {
+    return reference.classes.find(entry => ruleName(entry.name) === ruleName(sheet.className));
+  }
+
+  private declareFeature(s: Session, id: string, name: string, targetId?: string): void {
+    const token = this.table.tokens.find(entry => entry.id === id);
+    if (!token?.sheet || !this.canControl(s, token)) return this.deny(s);
+    const subclass = token.sheet.details?.notes.subclass;
+    const feature = this.classOf(token.sheet)?.abilities.find(entry => entry.name === name
+      && (entry.level ?? 0) <= token.sheet!.level && (!entry.subclass || entry.subclass === subclass));
+    if (!feature) return;
+    const target = this.table.tokens.find(entry => entry.id === targetId && entry.scene === token.scene
+      && (s.role === 'gm' || this.visibleToPlayer(s, entry)));
+    if (targetId && !target) return this.deny(s);
+    this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(), text: `Declarou ${feature.name}${target ? ' em ' + target.name : ''}.` }, target);
+  }
+
+  private detailsFor(sheet: NonNullable<Token['sheet']>) {
+    return sheet.details ??= this.sheetDetails(undefined, sheet.className, sheet.level);
+  }
+
+  private approveLevel(s: Session, id: string): void {
+    if (s.role !== 'gm') return this.deny(s);
+    const token = this.characters.find(entry => entry.id === id);
+    if (!token?.sheet) return;
+    const sheet = token.sheet;
+    const xp = sheetXp(sheet);
+    const approved = xpLevel(xp);
+    if (!this.classOf(sheet) || approved <= sheet.level) return;
+    (sheet.progression ??= { xp }).approved = approved;
+    this.advanceFixedLevels(token);
+    this.syncProgression();
+  }
+
+  private advanceFixedLevels(token: Token): void {
+    const sheet = token.sheet!;
+    const entry = this.classOf(sheet);
+    if (!entry) return;
+    while (sheet.level < (sheet.progression?.approved ?? 0)) {
+      const level = sheet.level + 1;
+      if (Object.values(levelRequirements(sheet, entry, level, sheet.details?.notes.subclass ?? '')).some(Boolean)) break;
+      this.applyLevel(token, entry, level, {});
+    }
+  }
+
+  private commitLevel(s: Session, id: string, level: number, choices: LevelChoices): void {
+    const token = this.characters.find(entry => entry.id === id);
+    if (!token?.sheet || s.role !== 'gm' && token.owner !== s.userId) return this.deny(s);
+    const sheet = token.sheet;
+    const entry = this.classOf(sheet);
+    if (!entry || level !== sheet.level + 1 || level > (sheet.progression?.approved ?? 0)
+      || !choices || typeof choices !== 'object' || Array.isArray(choices)) return;
+    const existing = sheet.details?.notes.subclass ?? '';
+    const initial = levelRequirements(sheet, entry, level, existing);
+    const subclass = initial.subclass ? choices.subclass ?? '' : existing;
+    const fail = (message: string) => this.send(s, { type: 'error', message });
+    if (initial.subclass && !classSubclasses(entry).includes(subclass)) return fail('Selecione uma subclasse válida.');
+    const req = levelRequirements(sheet, entry, level, subclass);
+    const trained = sheet.skills?.split(/[,;\n]/).map(value => value.trim()) ?? [];
+    const expertise = req.expertise ? choices.expertise : [];
+    const currentExpertise = progressionExpertise(sheet);
+    if (!Array.isArray(expertise) || expertise.length !== req.expertise || new Set(expertise).size !== req.expertise
+      || expertise.some(skill => !trained.includes(skill) || currentExpertise.includes(skill))) return fail('Escolha as Especializações novas entre as perícias proficientes.');
+    const style = req.style ? choices.style : undefined;
+    if (req.style && (!style || !fightingStyles.includes(style) || sheet.talents?.split(', ').includes(style))) return fail('Escolha um estilo de luta diferente dos já registrados.');
+    const feat = req.asi || req.epic ? choices.feat : undefined;
+    const featList = req.epic ? ['Boon of Combat Prowess', 'Boon of Skill', 'Boon of Speed'] : originFeats;
+    if (feat && (!featList.includes(feat) || feat !== 'Skilled' && sheet.talents?.split(', ').includes(feat))) return fail('Escolha um talento disponível.');
+    const increases = (req.asi && !feat || req.epic) ? choices.increases : undefined;
+    if ((req.asi && !feat || req.epic) && (!Array.isArray(increases) || increases.length !== 6
+      || increases.some((value, index) => !Number.isInteger(value) || value < 0 || value > 2 || sheet.scores[index] + value > (req.epic ? 30 : 20))
+      || increases.reduce((sum, value) => sum + value, 0) !== (req.epic ? 1 : 2)
+      || req.epic && !feat)) return fail('Distribua os aumentos válidos para este nível.');
+    const magic = req.spells || req.cantrips ? choices.magic : [];
+    if (!Array.isArray(magic) || new Set(magic).size !== magic.length) return fail('Selecione as novas magias.');
+    const known = new Set(sheet.magic ?? []);
+    const selected = magic.map(id => powers.find(power => power.id === id && !known.has(id)
+      && !grantedSubclassSpell(power.name, subclass, level) && canPrepare(power, sheet.className, level, subclass)));
+    if (selected.some(power => !power) || selected.filter(power => power?.circle === 0).length !== req.cantrips
+      || selected.filter(power => (power?.circle ?? 0) > 0).length !== req.spells) return fail(`Selecione ${req.cantrips} truque(s) e ${req.spells} magia(s) elegíveis.`);
+    let spellbook: string[] | undefined, prepared: string[] | undefined;
+    if (req.book) {
+      const prior = new Set(sheet.spellbook ?? (sheet.magic ?? []).filter(id => powers.some(power => power.id === id && power.circle! > 0)));
+      if (!Array.isArray(choices.spellbook) || choices.spellbook.length !== req.book || new Set(choices.spellbook).size !== req.book
+        || choices.spellbook.some(id => prior.has(id) || !powers.some(power => power.id === id && power.circle! > 0 && canPrepare(power, sheet.className, level)))) {
+        return fail('Escolha duas novas magias de Mago para inscrever no grimório.');
+      }
+      spellbook = [...prior, ...choices.spellbook];
+      if (!Array.isArray(choices.prepared) || new Set(choices.prepared).size !== choices.prepared.length
+        || choices.prepared.length !== Math.min(req.prepared, spellbook.length) || choices.prepared.some(id => !spellbook!.includes(id))) {
+        return fail('Escolha as magias preparadas entre as opções do grimório.');
+      }
+      prepared = choices.prepared;
+    }
+    this.applyLevel(token, entry, level, { subclass, increases, expertise, style, feat, magic, spellbook, prepared, hpMode: choices.hpMode === 'rolled' ? 'rolled' : 'fixed' });
+    this.advanceFixedLevels(token);
+    this.syncProgression();
+  }
+
+  private applyLevel(token: Token, entry: ClassEntry, level: number, choices: LevelChoices): void {
+    const sheet = token.sheet!;
+    const details = this.detailsFor(sheet);
+    const before = { subclass: details.notes.subclass ?? '', talents: sheet.talents ?? '', magic: [...(sheet.magic ?? [])],
+      expertise: [...progressionExpertise(sheet)], spellbook: sheet.spellbook ? [...sheet.spellbook] : undefined };
+    const conBefore = abilityModifier(sheet.scores[2]);
+    if (choices.increases) sheet.scores = sheet.scores.map((value, index) => value + choices.increases![index]);
+    const constitution = abilityModifier(sheet.scores[2]);
+    const hitDie = entry.hitDie ?? 8;
+    const die = choices.hpMode === 'rolled' ? randomInt(1, hitDie + 1) : hitDie / 2 + 1;
+    const hpGain = Math.max(1, die + constitution) + sheet.level * (constitution - conBefore)
+      + Number(['anao', 'dwarf'].includes(ruleName(sheet.species))) + (before.talents.split(', ').includes('Tough') ? 2 : 0)
+      + (choices.feat === 'Tough' ? 2 * level : 0)
+      + (before.subclass === 'Draconic Sorcery' ? 1 : choices.subclass === 'Draconic Sorcery' ? level : 0);
+    if (choices.subclass) details.notes.subclass = choices.subclass;
+    if (choices.feat || choices.style) sheet.talents = [before.talents, choices.feat, choices.style].filter(Boolean).join(', ');
+    const granted = powers.filter(power => power.spell && grantedSubclassSpell(power.name, details.notes.subclass, level)).map(power => power.id);
+    if (choices.spellbook) sheet.spellbook = choices.spellbook;
+    const retainedMagic = choices.prepared ? before.magic.filter(id => powers.some(power => power.id === id && power.circle === 0)) : before.magic;
+    sheet.magic = [...new Set([...retainedMagic, ...(choices.magic ?? []), ...(choices.prepared ?? []), ...granted])];
+    const expertise = [...before.expertise, ...(choices.expertise ?? [])];
+    const steps = sheet.progression!.steps ??= [];
+    steps.push({ ...choices, expertise, level, hpGain, die, before });
+    sheet.level = level;
+    sheet.maxHp += hpGain;
+    if (sheet.hp > 0) sheet.hp = Math.min(sheet.maxHp, sheet.hp + hpGain);
+    this.refreshLevelStats(sheet, entry);
+    this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${token.name} subiu para o nível ${level} (+${hpGain} PV máximos).` }, ['gm', token.owner]);
+  }
+
+  private lowerLevel(token: Token, level: number): void {
+    const sheet = token.sheet!;
+    const entry = this.classOf(sheet);
+    const details = this.detailsFor(sheet);
+    const steps = sheet.progression?.steps ?? [];
+    while (sheet.level > level) {
+      const step: LevelStep | undefined = steps.at(-1)?.level === sheet.level ? steps.pop() : undefined;
+      if (step?.increases) sheet.scores = sheet.scores.map((score, index) => score - step.increases![index]);
+      if (step?.before) {
+        sheet.talents = step.before.talents;
+        sheet.magic = step.before.magic;
+        sheet.spellbook = step.before.spellbook;
+        details.notes.subclass = step.before.subclass;
+      }
+      const tough = sheet.talents?.split(', ').includes('Tough');
+      const dwarf = ['anao', 'dwarf'].includes(ruleName(sheet.species));
+      const fallback = Math.max(1, (entry?.hitDie ?? 8) / 2 + 1 + abilityModifier(sheet.scores[2])) + Number(dwarf) + (tough ? 2 : 0);
+      sheet.maxHp = Math.max(1, sheet.maxHp - (step?.hpGain ?? fallback));
+      sheet.level--;
+    }
+    sheet.hp = Math.min(sheet.hp, sheet.maxHp);
+    if (sheet.level < 3) details.notes.subclass = '';
+    sheet.magic = sheet.magic?.filter(id => powers.some(power => power.id === id && canPrepare(power, sheet.className, level, details.notes.subclass)));
+    sheet.spellbook = sheet.spellbook?.filter(id => powers.some(power => power.id === id && canPrepare(power, sheet.className, level)));
+    this.refreshLevelStats(sheet, entry);
+  }
+
+  private refreshLevelStats(sheet: NonNullable<Token['sheet']>, entry: ClassEntry | undefined): void {
+    const details = this.detailsFor(sheet);
+    details.slots = spellSlots(entry, sheet.level, details.notes.subclass ?? '').map((total, index) =>
+      ({ total, spent: Math.min(total, details.slots[index]?.spent ?? 0) }));
+    details.counters.hitDiceSpent = Math.min(sheet.level, details.counters.hitDiceSpent ?? 0);
+    if (entry && sheet.creation) {
+      const species = reference.species.find(entry => [entry.name, entry.english].some(name => ruleName(name) === ruleName(sheet.species)))?.english.toLowerCase() ?? ruleName(sheet.species);
+      sheet.speed = startingSpeed(species, entry.english, sheet.level, sheet.creation.armor, details.shield);
+      sheet.armor = armorClass(sheet.scores, sheet.creation.armor, details.shield, entry.english, sheet.talents?.split(', ').includes('Defense') ?? false, details.notes.subclass);
+    }
+  }
   private get characterRequests(): string[] { return this.store.data.characterRequests ??= []; }
 
   private sendCharacterList(s: Session, notice?: string): void {
@@ -305,6 +534,7 @@ export class GameServer {
     this.store.save();
     this.send(s, { type: 'character:selected' });
     for (const session of this.sessions) if (session.userId) this.sendTable(session);
+    for (const [checkId, check] of Object.entries(this.checks)) if (check.pending.includes(s.userId!)) this.sendCheck(s, checkId, check);
   }
 
   private sendTable(s: Session): void {
@@ -425,7 +655,7 @@ export class GameServer {
       case 'turn:advance': {
         const scene = table.scenes.find(entry => entry.id === action.scene);
         const token = table.tokens.find(entry => entry.id === action.id && entry.scene === action.scene);
-        if (!scene || !token) return;
+        if (!scene || !token || token.defeated) return;
         if (action.kind === 'turn:start' && scene.turn) return;
         if (action.kind === 'turn:advance' && (!scene.turn || action.version !== (scene.turn.version ?? ''))) return;
         if (!token.sheet || token.needsSheet) {
@@ -439,7 +669,7 @@ export class GameServer {
       case 'turn:rollInitiative': {
         const scene = table.scenes.find(entry => entry.id === action.scene);
         const participant = table.tokens.find(token => token.id === action.id && token.scene === action.scene);
-        if (!scene || !participant?.sheet || participant.needsSheet) return;
+        if (!scene || !participant?.sheet || participant.needsSheet || participant.defeated) return;
         const initiative = scene.initiative ??= {};
         if (action.kind === 'turn:initiative') {
           if (action.score !== null && (!Number.isInteger(action.score) || Math.abs(action.score) > 999)) return;
@@ -447,10 +677,14 @@ export class GameServer {
           else initiative[participant.id] = action.score;
         } else {
           if (!rollModes.includes(action.mode)) return;
-          const { dice, die } = this.d20(action.mode);
-          const modifier = getMonster(participant.monsterId)?.initiative ?? abilityModifier(participant.sheet.scores[1]);
+          const subclass = participant.sheet.details?.notes.subclass;
+          const advantage = participant.sheet.level >= 3 && ['Champion', 'Assassin'].includes(subclass ?? '');
+          const mode = advantage ? action.mode === 'disadvantage' ? 'normal' : 'advantage' : action.mode;
+          const { dice, die } = this.d20(mode);
+          const modifier = getMonster(participant.monsterId)?.initiative
+            ?? initiativeBonus(participant.sheet, proficiencyBonus(participant.sheet.level));
           const group = action.group === true && participant.monsterId
-            ? table.tokens.filter(token => token.scene === action.scene && token.monsterId === participant.monsterId)
+            ? table.tokens.filter(token => token.scene === action.scene && token.monsterId === participant.monsterId && !token.defeated)
             : [participant];
           for (const token of group) initiative[token.id] = die + modifier;
           const result: ServerMessage = { type: 'chat', from: participant.name, at: Date.now(),
@@ -547,23 +781,86 @@ export class GameServer {
           const line = (value: unknown) => typeof value === 'string' ? value.trim().slice(0, 300) : '';
           const effectiveLevel = s.role === 'gm' ? level : token.sheet?.level ?? table.level;
           const details = this.sheetDetails(sheet.details ?? token.sheet?.details, className, effectiveLevel);
-          const magic = powers.filter(power => canPrepare(power, className, effectiveLevel)
-            && Array.isArray(sheet.magic) && sheet.magic.includes(power.id)).map(power => power.id);
+          const characterClass = reference.classes.find(entry => ruleName(entry.name) === ruleName(className));
+          const characterSpecies = reference.species.find(entry => [entry.name, entry.english].some(name => ruleName(name) === ruleName(species)))?.english.toLowerCase()
+            ?? (['elfo drow', 'elfo da floresta'].includes(ruleName(species)) ? ruleName(species) : '');
+          const choice = s.role === 'player' ? sheet.creation : undefined;
+          let finalScores = scores, finalHp = hp, finalMaxHp = maxHp, finalArmor = armor;
+          let proficientSkills = line(sheet.skills), languages = line(sheet.languages), talents = line(sheet.talents);
+          if (s.role === 'player') {
+            const english = characterClass?.english ?? '';
+            const subclassOptions = effectiveLevel >= 3 ? [...new Set(characterClass?.abilities.flatMap(entry => entry.subclass ? [entry.subclass] : []))] : [];
+            const error = creationError(choice!, background, english, effectiveLevel, [...skills.keys()], characterSpecies, subclassOptions);
+            if (error || !choice) return this.send(s, { type: 'error', message: error || 'Complete as escolhas de criação.' });
+            if (sheet.alignment && !alignments.includes(sheet.alignment)) return this.send(s, { type: 'error', message: 'Escolha um alinhamento da lista ou deixe em branco.' });
+            const origin = backgrounds[background], training = classTraining[english];
+            finalScores = choice.baseScores.map((value, index) => value + choice.increases[index]);
+            finalHp = finalMaxHp = initialHp(characterClass?.hitDie ?? 8, effectiveLevel, finalScores[2], characterSpecies === 'dwarf', origin.feat === 'Tough' || choice.speciesFeat === 'Tough')
+              + (choice.subclass === 'Draconic Sorcery' ? effectiveLevel : 0);
+            finalArmor = armorClass(finalScores, choice.armor, details.shield, english, choice.fightingStyle === 'Defense', choice.subclass);
+            proficientSkills = [...origin.skills, ...choice.classSkills, choice.speciesSkill].filter(Boolean).join(', ');
+            languages = ['Comum', ...choice.languages, ...(english === 'Rogue' ? ['Gíria dos Ladrões'] : english === 'Druid' ? ['Druídico'] : [])].join(', ');
+            talents = [origin.feat, choice.speciesFeat, choice.fightingStyle].filter(Boolean).join(', ');
+            details.notes.subclass = choice.subclass;
+            details.notes.saveProficiencies = training.saves.map(index => abilityNames[index]).join(', ');
+            details.notes.armorTraining = [['L', 'Leves'], ['M', 'Médias'], ['H', 'Pesadas'], ['+', 'Escudos']]
+              .filter(([key]) => training.armor.includes(key)).map(([, label]) => label).join(', ') || 'Nenhum';
+            details.notes.weapons = training.weapons.replace(/^SM$/, 'Simples e marciais').replace(/^S\b/, 'Simples');
+            details.notes.tools = [choice.tool, ...(english === 'Rogue' ? ['Ferramentas de Ladrão'] : english === 'Druid' ? ['Kit de Herbalismo'] : [])].join(', ');
+            for (const key of ['xp', 'tempHp', 'hitDiceSpent', 'deathSuccess', 'deathFailure', 'secondWindSpent']) details.counters[key] = 0;
+            details.slots.forEach(slot => { slot.spent = 0; });
+            details.inspiration = english !== '' && characterSpecies === 'human';
+          }
+          const magic = powers.filter(power => canPrepare(power, className, effectiveLevel, details.notes.subclass)
+            && (grantedSubclassSpell(power.name, details.notes.subclass, effectiveLevel)
+              || Array.isArray(sheet.magic) && sheet.magic.includes(power.id))).map(power => power.id);
+          const previousSheet = token.sheet;
+          let spellbook = previousSheet?.spellbook;
+          if (choice) {
+            const [cantrips, prepared] = spellLimits(characterClass, effectiveLevel, details.notes.subclass);
+            const selected = powers.filter(power => magic.includes(power.id) && !grantedSubclassSpell(power.name, details.notes.subclass, effectiveLevel));
+            if (selected.filter(power => power.circle === 0).length !== cantrips || selected.filter(power => power.circle! > 0).length !== prepared) {
+              return this.send(s, { type: 'error', message: `Escolha ${cantrips} truque(s) e ${prepared} magia(s) preparadas.` });
+            }
+            if (characterClass?.english === 'Wizard') {
+              spellbook = Array.isArray(sheet.spellbook) ? [...new Set(sheet.spellbook)] : [];
+              if (spellbook.length !== 6 + 2 * (effectiveLevel - 1) || spellbook.some(id => !powers.some(power =>
+                power.id === id && power.circle! > 0 && canPrepare(power, className, effectiveLevel)))
+                || selected.some(power => power.circle! > 0 && !spellbook!.includes(power.id))) {
+                return this.send(s, { type: 'error', message: 'Complete o grimório e prepare magias inscritas nele.' });
+              }
+            }
+          }
           token.sheet = { level: effectiveLevel,
-            characterName: characterName || token.name, alignment: line(sheet.alignment), languages: line(sheet.languages),
-            skills: line(sheet.skills), talents: line(sheet.talents), magic, details, hp, maxHp, armor,
-            speed: s.role === 'gm' ? speed : token.sheet?.speed ?? speciesSpeed(species), scores, className: className.slice(0, 80),
+            characterName: characterName || token.name, alignment: line(sheet.alignment), languages,
+            skills: proficientSkills, talents, creation: choice ?? token.sheet?.creation, magic, spellbook, details, hp: finalHp, maxHp: finalMaxHp, armor: finalArmor,
+            progression: token.owner ? previousSheet?.progression ?? { xp: Math.max(details.counters.xp, xpThresholds[effectiveLevel - 1]) } : undefined,
+            speed: s.role === 'gm' ? speed : startingSpeed(characterSpecies, characterClass?.english ?? '', effectiveLevel, choice?.armor ?? '', details.shield),
+            scores: finalScores, className: className.slice(0, 80),
             species: species.slice(0, 80), background: background.slice(0, 80), notes: notes.slice(0, 5000),
-            weapon: weapon && { name: weapon.name.trim().slice(0, 80), ability: weapon.ability,
-              dice: weapon.dice.trim(), proficient: weapon.proficient === true } };
+            weapon: weapon && (s.role === 'player' ? catalogWeapon(weapon.name, weapon.ability, characterClass?.english ?? '')
+              : { name: weapon.name.trim().slice(0, 80), ability: weapon.ability,
+                dice: weapon.dice.trim(), proficient: weapon.proficient === true }) };
           token.name = token.sheet.characterName || token.name;
           token.needsSheet = false;
+          if (token.sheet.progression) {
+            const progress = token.sheet.progression;
+            if (previousSheet && previousSheet.level !== effectiveLevel) {
+              progress.xp = Math.max(progress.xp, xpThresholds[effectiveLevel - 1]);
+              delete progress.steps;
+              delete progress.approved;
+            }
+            details.counters.xp = progress.xp;
+            if (arcaneSubclass(details.notes.subclass)) details.slots = spellSlots(characterClass, effectiveLevel, details.notes.subclass)
+              .map((total, index) => ({ total, spent: Math.min(total, details.slots[index]?.spent ?? 0) }));
+          }
+          this.send(s, { type: 'sheet:saved', id: token.id });
         }
         else {
           if (s.role === 'player' && token.needsSheet) {
             return this.send(s, { type: 'error', message: 'Complete a ficha antes de mover seu personagem.' });
           }
-          if (!token.scene || !point(action.x, action.y)) return;
+          if (token.defeated || !token.scene || !point(action.x, action.y)) return;
           const scene = table.scenes.find(entry => entry.id === token.scene);
           const turn = scene?.turn;
           if (turn && (!turn.inProgress || turn.actor !== token.id)) {
@@ -629,9 +926,25 @@ export class GameServer {
     }
     const id = randomUUID();
     const name = msg.name.trim().slice(0, 100);
-    this.checks[id] = { name, dc: msg.dc, pending: active.map(session => session.userId!) };
-    for (const session of active) this.send(session, { type: 'check', id, name });
+    if (msg.skill !== undefined && !skills.has(msg.skill) || msg.save !== undefined && (!Number.isInteger(msg.save) || msg.save < 0 || msg.save > 5)
+      || msg.skill !== undefined && msg.save !== undefined) return;
+    this.checks[id] = { name, dc: msg.dc, pending: active.map(session => session.userId!), skill: msg.skill, save: msg.save };
+    for (const session of active) this.sendCheck(session, id, this.checks[id]);
     this.postChat({ type: 'chat', from: 'Mesa', at: Date.now(), text: `${name} (CD ${msg.dc}) solicitado para ${active.map(p => p.name).join(', ')}.` }, ['gm']);
+  }
+
+  private checkBonus(s: Session, check: NonNullable<WorldStore['data']['checks']>[string]): number | undefined {
+    const sheet = !s.choosingCharacter ? this.table.tokens.find(token => token.owner === s.userId)?.sheet : undefined;
+    if (!sheet) return undefined;
+    const skill = check.skill ? skills.get(check.skill) : undefined;
+    if (skill) return this.skillBonus(sheet, skill);
+    if (check.save === undefined) return undefined;
+    const proficient = sheet.details?.notes.saveProficiencies?.split(/[,;\n]/).map(ruleName).includes(ruleName(abilityNames[check.save]));
+    return abilityModifier(sheet.scores[check.save]) + (proficient ? proficiencyBonus(sheet.level) : 0);
+  }
+
+  private sendCheck(s: Session, id: string, check: NonNullable<WorldStore['data']['checks']>[string]): void {
+    if (!s.choosingCharacter) this.send(s, { type: 'check', id, name: check.name, bonus: this.checkBonus(s, check) });
   }
 
   private rollCheck(s: Session, msg: Extract<ClientMessage, { type: 'check:roll' }>): void {
@@ -639,13 +952,14 @@ export class GameServer {
     if (!check?.pending?.includes(s.userId!) || !Number.isInteger(msg.bonus) || Math.abs(msg.bonus) > 99
       || !rollModes.includes(msg.mode)) return;
     const { dice, die } = this.d20(msg.mode);
-    const total = die + msg.bonus;
+    const bonus = this.checkBonus(s, check) ?? msg.bonus;
+    const total = die + bonus;
     check.pending = check.pending.filter(id => id !== s.userId);
     if (!check.pending.length) delete this.checks[msg.id];
     this.send(s, { type: 'check:done', id: msg.id });
     this.postChat({
       type: 'chat', from: s.name, at: Date.now(),
-      text: `${check.name}: [${dice.join(', ')}] → ${die} (${msg.bonus >= 0 ? '+' : ''}${msg.bonus}) = ${total} — ${total >= check.dc ? 'passou' : 'falhou'}.`,
+      text: `${check.name}: [${dice.join(', ')}] → ${die} (${bonus >= 0 ? '+' : ''}${bonus}) = ${total} — ${total >= check.dc ? 'passou' : 'falhou'}.`,
     });
   }
 
@@ -686,7 +1000,7 @@ export class GameServer {
     if (token.darkvisionFeet !== undefined) return token.darkvisionFeet;
     const monster = getMonster(token.monsterId);
     return monster ? Number(monster.senses.match(/Darkvision (\d+)/i)?.[1] ?? 0)
-      : speciesDarkvision(token.sheet?.species ?? '');
+      : speciesDarkvision(token.sheet?.species ?? '') + (token.sheet && token.sheet.level >= 3 && token.sheet.details?.notes.subclass === 'Gloom Stalker' ? 60 : 0);
   }
 
   private visibleToPlayer(s: Session, token: Table['tokens'][number]): boolean {
@@ -734,7 +1048,8 @@ export class GameServer {
     const { dice, die } = this.d20(msg.mode);
     const modifier = abilityModifier(scores[weapon.ability]);
     const total = die + modifier + (weapon.proficient ? proficiencyBonus(level) : 0);
-    const critical = die === 20;
+    const critical = die >= (token.sheet.details?.notes.subclass === 'Champion' && token.sheet.level >= 3
+      ? token.sheet.level >= 15 ? 18 : 19 : 20);
     const hit = critical ? 'acerto crítico' : die === 1 ? 'erro' : target?.sheet
       ? (total >= target.sheet.armor ? 'acerto' : 'erro') : 'aguardando decisão do mestre';
     const damageRoll = Array.from({ length: damage.count * (critical ? 2 : 1) }, () => randomInt(1, damage.sides + 1));
@@ -758,7 +1073,25 @@ export class GameServer {
     if (!token?.sheet || !this.canControl(s, token)) return this.deny(s);
     const result = usePower(token.sheet, msg.power);
     if (!result) return this.deny(s);
+    const details = token.sheet.details ?? this.sheetDetails(undefined, token.sheet.className, token.sheet.level);
+    const spell = powers.find(power => power.id === msg.power && power.spell);
+    const pact = ruleName(token.sheet.className) === 'bruxo';
+    const slot = spell?.circle ? details.slots.find((entry, index) =>
+      (pact ? index + 1 >= spell.circle! : index + 1 === spell.circle) && entry.spent < entry.total) : undefined;
+    if (spell?.circle && !slot && !(ruleName(token.sheet.className) === 'bruxo' && spell.circle >= 6)) {
+      return this.send(s, { type: 'error', message: 'Nenhum espaço de magia compatível está disponível.' });
+    }
+    if (msg.power === 'second-wind') {
+      const spent = details.counters.secondWindSpent ?? 0;
+      if (spent >= secondWindUses(token.sheet.level)) return this.send(s, { type: 'error', message: 'Você já gastou todos os usos de Second Wind.' });
+      details.counters.secondWindSpent = spent + 1;
+    }
+    if (slot) slot.spent++;
+    token.sheet.details = details;
     this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(), text: result });
+    if (slot || msg.power === 'second-wind') {
+      for (const session of this.sessions) if (session.userId) this.sendTable(session);
+    }
   }
 
   private rollSkill(s: Session, msg: Extract<ClientMessage, { type: 'skill:roll' }>): void {
@@ -766,19 +1099,25 @@ export class GameServer {
     const skill = skills.get(msg.skill) ?? [...skills.values()].find(entry => entry.legacy === msg.skill);
     if (!token?.sheet || !this.canControl(s, token) || !skill) return this.deny(s);
     const sheet = token.sheet;
-    const proficient = sheet.skills?.split(/[,;\n]/).map(ruleName)
-      .some(name => name === ruleName(skill.name) || name === ruleName(skill.legacy));
-    const modifier = abilityModifier(sheet.scores[skill.ability]) + (proficient ? proficiencyBonus(sheet.level) : 0);
+    const modifier = this.skillBonus(sheet, skill);
     const die = randomInt(1, 21);
     this.sendTokenRoll(token, { type: 'chat', from: token.name, at: Date.now(),
       text: `${skill.name}: d20 (${die}) ${modifier >= 0 ? '+' : '−'} ${Math.abs(modifier)} = ${die + modifier}.` });
+  }
+
+  private skillBonus(sheet: NonNullable<Token['sheet']>, skill: { name: string; legacy: string; ability: number }): number {
+    const proficient = sheet.skills?.split(/[,;\n]/).map(ruleName)
+      .some(name => name === ruleName(skill.name) || name === ruleName(skill.legacy));
+    const rank = proficient ? (progressionExpertise(sheet).includes(skill.name) ? 2 : 1) : 0;
+    return abilityModifier(sheet.scores[skill.ability]) + rank * proficiencyBonus(sheet.level)
+      + (!rank && ruleName(sheet.className) === 'bardo' && sheet.level >= 2 ? Math.floor(proficiencyBonus(sheet.level) / 2) : 0);
   }
 
   private rollMonster(s: Session, msg: Extract<ClientMessage, { type: 'monster:roll' }>): void {
     if (s.role !== 'gm' || !Number.isInteger(msg.action)) return this.deny(s);
     const token = this.table.tokens.find(entry => entry.id === msg.id);
     const action = getMonster(token?.monsterId)?.actions[msg.action];
-    if (!token || !action) return;
+    if (!token || token.defeated || !action) return;
     const target = this.table.tokens.find(entry => entry.id === msg.target && entry.scene === token.scene);
     if (msg.target && !target) return;
     const body = action.description.replace(/−/g, '-');
@@ -799,21 +1138,21 @@ export class GameServer {
   }
 
   private sheetDetails(raw: unknown, className: string, level: number) {
-    if (!isObj(raw)) return undefined;
-    const notes = isObj(raw.notes) ? raw.notes : {};
-    const counters = isObj(raw.counters) ? raw.counters : {};
+    const details = isObj(raw) ? raw : {};
+    const notes = isObj(details.notes) ? details.notes : {};
+    const counters = isObj(details.counters) ? details.counters : {};
     const number = (value: unknown, max: number) => typeof value === 'number' && Number.isInteger(value)
       ? Math.max(0, Math.min(max, value)) : 0;
     const textFields = ['subclass', 'size', 'saveProficiencies', 'armorTraining', 'weapons', 'tools', 'traits',
       'appearance', 'story', 'equipment', 'attunement', 'spellAbility'];
-    const numberFields = ['xp', 'tempHp', 'hitDiceSpent', 'deathSuccess', 'deathFailure', 'cp', 'sp', 'ep', 'gp', 'pp'];
+    const numberFields = ['xp', 'tempHp', 'hitDiceSpent', 'deathSuccess', 'deathFailure', 'secondWindSpent', 'cp', 'sp', 'ep', 'gp', 'pp'];
     const progress = reference.classes.find(entry => ruleName(entry.name) === ruleName(className))?.rows[level - 1];
-    const rawSlots: unknown[] = Array.isArray(raw.slots) ? raw.slots : [];
+    const rawSlots: unknown[] = Array.isArray(details.slots) ? details.slots : [];
     return {
       notes: Object.fromEntries(textFields.map(key => [key, typeof notes[key] === 'string' ? notes[key].slice(0, 2000) : ''])),
       counters: Object.fromEntries(numberFields.map(key => [key, number(counters[key],
-        key.startsWith('death') ? 3 : key === 'hitDiceSpent' ? level : 9_999_999)])),
-      inspiration: raw.inspiration === true, shield: raw.shield === true,
+        key.startsWith('death') ? 3 : key === 'hitDiceSpent' ? level : key === 'secondWindSpent' ? secondWindUses(level) : 9_999_999)])),
+      inspiration: details.inspiration === true, shield: details.shield === true,
       slots: Array.from({ length: 9 }, (_, index) => {
         const total = progress?.slots[index] ?? (progress?.pactCircle === index + 1 ? progress.pactSlots ?? 0 : 0);
         const slot = rawSlots[index];

@@ -1,5 +1,5 @@
 // Contrato de rede entre host e clientes. Mudou algo aqui? Suba PROTOCOL_VERSION.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 6;
 export const DEFAULT_PORT = 30500;
 
 export type Role = 'gm' | 'player';
@@ -50,8 +50,11 @@ export interface Sheet {
   alignment?: string;
   languages?: string;
   skills?: string;
+  creation?: import('./creation').CreationChoices;
+  progression?: import('./progression').Progression;
   talents?: string;
   magic?: string[];
+  spellbook?: string[];
   details?: SheetDetails;
   level: number;
   className: string;
@@ -86,6 +89,8 @@ export interface Monster {
   saves: Record<string, number>;
   senses: string;
   cr: string;
+  xp?: number;
+  lairXp?: number;
   legendaryUses?: { normal: number; lair?: number };
   stats: string;
   actions: { section: string; name: string; description: string }[];
@@ -109,6 +114,7 @@ export interface Token {
   monsterId?: string;
   monster?: Monster;
   needsSheet?: boolean;
+  defeated?: boolean;
 }
 export interface Table {
   level: number;
@@ -144,6 +150,11 @@ export type TableAction =
 export type ClientMessage =
   | { type: 'hello'; protocol: number; name: string; userKey: string; gmToken?: string; recoveryCode?: string }
   | { type: 'recovery:issue'; userId: string }
+  | { type: 'xp:adjust'; id: string; amount: number; reason: string; confirmLoss?: boolean }
+  | { type: 'xp:defeat'; id: string; recipients: string[]; lair?: boolean }
+  | { type: 'level:approve'; id: string }
+  | { type: 'level:commit'; id: string; level: number; choices: import('./progression').LevelChoices }
+  | { type: 'feature:declare'; id: string; feature: string; target?: string }
   | { type: 'character:select'; id: string }
   | { type: 'character:request' }
   | { type: 'character:decide'; userId: string; approved: boolean }
@@ -151,7 +162,7 @@ export type ClientMessage =
   | { type: 'chat:clear' }
   | { type: 'table'; action: TableAction }
   | { type: 'roll'; formula: string; visibility: 'public' | 'private' | 'blind' }
-  | { type: 'check:request'; name: string; dc: number; users: string[] }
+  | { type: 'check:request'; name: string; dc: number; users: string[]; skill?: string; save?: number }
   | { type: 'check:roll'; id: string; bonus: number; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'ability:roll'; id: string; ability: number; proficiency: boolean; mode: 'normal' | 'advantage' | 'disadvantage' }
   | { type: 'attack:roll'; id: string; target: string; mode: 'normal' | 'advantage' | 'disadvantage' }
@@ -166,6 +177,7 @@ export type ServerMessage =
   | { type: 'recovery:code'; name: string; code: string; expiresAt: number }
   | { type: 'character:list'; characters: { id: string; name: string; needsSheet: boolean }[]; pending: boolean; notice?: string }
   | { type: 'character:selected' }
+  | { type: 'sheet:saved'; id: string }
   | { type: 'character:requests'; requests: { id: string; name: string }[] }
   | { type: 'users'; users: UserInfo[] }
   | ChatMessage
@@ -173,7 +185,7 @@ export type ServerMessage =
   | { type: 'table'; table: Table }
   | { type: 'powers'; powers: Power[]; skills: string[]; skillDetails?: Record<string, string>; skillAliases?: Record<string, string>; reference: RulesReference }
   | { type: 'monsters'; monsters: Pick<Monster, 'id' | 'name' | 'cr' | 'armor' | 'hp'>[] }
-  | { type: 'check'; id: string; name: string }
+  | { type: 'check'; id: string; name: string; bonus?: number }
   | { type: 'check:done'; id: string }
   | { type: 'doc:upsert'; doc: VttDocument }
   | { type: 'doc:delete'; id: string }
@@ -207,7 +219,7 @@ export interface RuleFeature {
   summary?: string;
 }
 export interface RulesReference {
-  classes: { name: string; english: string; hitDie?: number; rows: { level: number; bonus: number; features: string; slots: number[];
+  classes: { name: string; english: string; hitDie?: number; rows: { level: number; bonus: number; features: string; slots: number[]; resources?: string;
     pactSlots?: number; pactCircle?: number }[]; abilities: RuleFeature[] }[];
   species: (RuleFeature & { english: string })[];
 }

@@ -1,7 +1,12 @@
 import type { CampaignInfo, ChatMessage, ClientMessage, Monster, Power, Role, RuleFeature, RulesReference, Scene, ServerMessage, Sheet, SheetDetails, Table, TableAction, Token, UserInfo } from '../shared/protocol';
+import { alignments, armorCatalog, armorClass, backgrounds, classTraining, commonLanguages, creationIssues, expertiseCount,
+  catalogWeapon, fightingStyles, increaseChoices, initialHp, originFeats, pointCosts, secondWindUses, speciesSkills, standardScores, startingSpeed, styleAvailable, toolChoices, weaponNames } from '../shared/creation.js';
+import type { CreationChoices } from '../shared/creation.js';
+import { arcaneSubclass, classSubclasses, grantedSubclassSpell, levelRequirements, progressionExpertise, sheetXp, spellAvailable, spellLimits, spellSlots, subclassSpellNames, xpLevel, xpThresholds } from '../shared/progression.js';
+import type { LevelChoices } from '../shared/progression.js';
 
 // Mantenha em sincronia com src/shared/protocol.ts (o renderer só importa tipos).
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 6;
 
 interface VttApi {
   addresses(): Promise<{ iface: string; address: string; kind: string }[]>;
@@ -125,6 +130,9 @@ function onMessage(msg: ServerMessage): void {
       break;
     }
     case 'character:selected': $<HTMLDialogElement>('character-dialog').close(); break;
+    case 'sheet:saved':
+      if (msg.id === sheetToken && sheetSaveTimer !== undefined) sheetDialog.close();
+      break;
     case 'character:requests':
       $('character-requests').hidden = !msg.requests.length;
       $('character-request-list').replaceChildren(...msg.requests.map(request => {
@@ -164,15 +172,26 @@ function onMessage(msg: ServerMessage): void {
       const options = (names: string[]) => names.map(name => new Option(name, name));
       $('srd-classes').replaceChildren(...options(reference?.classes.map(entry => entry.name) ?? []));
       $('srd-species').replaceChildren(...options([...(reference?.species.map(entry => entry.name) ?? []), 'Elfo Drow', 'Elfo da Floresta']));
+      $('srd-backgrounds').replaceChildren(...options(Object.keys(backgrounds).sort((a, b) => a.localeCompare(b, 'pt-BR'))));
+      $('alignments').replaceChildren(...options(alignments));
+      $('check-stat').replaceChildren(new Option('Modificador manual', ''), ...skills.map(skill => new Option(skill, 'skill:' + skill)),
+        ...abilities.map((ability, index) => new Option('Salvaguarda de ' + ability, 'save:' + index)));
       renderCatalog();
       renderTable();
       break;
     case 'monsters': monsters = msg.monsters; renderMonsterOptions(); break;
-    case 'check': showCheck(msg.id, msg.name); break;
+    case 'check': showCheck(msg.id, msg.name, msg.bonus); break;
     case 'check:done': document.getElementById('check-' + msg.id)?.remove(); break;
     case 'chat': log(`${msg.from}: ${msg.text}`); break;
     case 'chat:clear': $('log').replaceChildren(); break;
-    case 'error': log(msg.message, 'sys'); break;
+    case 'error':
+      log(msg.message, 'sys');
+      if ($<HTMLDialogElement>('level-dialog').open) $('level-error').textContent = msg.message;
+      if (sheetSaveTimer !== undefined) {
+        finishSheetSave();
+        showSheetIssues([{ message: msg.message }]);
+      }
+      break;
     // doc:upsert / doc:delete: serão tratados quando existirem fichas, cenas, etc.
   }
 }
@@ -217,6 +236,9 @@ async function showRoom(info: RoomInfo): Promise<void> {
 }
 
 function showHome(error = ''): void {
+  $<HTMLDialogElement>('level-dialog').close();
+  levelFormKey = '';
+  lastLevelPrompt = '';
   $<HTMLDialogElement>('character-dialog').close();
   $('character-requests').hidden = true;
   $('character-request-list').replaceChildren();
@@ -385,8 +407,213 @@ function send(message: ClientMessage): void {
 
 function act(action: TableAction): void { send({ type: 'table', action }); }
 
+const xpCharacter = $<HTMLSelectElement>('xp-character');
+const xpMonster = $<HTMLSelectElement>('xp-monster');
+const xpRecipients = $<HTMLSelectElement>('xp-recipients');
+const xpLair = $<HTMLInputElement>('xp-lair');
+const levelDialog = $<HTMLDialogElement>('level-dialog');
+const levelForm = $<HTMLFormElement>('level-form');
+let levelFormKey = '';
+let lastLevelPrompt = '';
+const characterTokens = () => [...(table?.tokens ?? []), ...(table?.archivedCharacters ?? [])].filter(token => token.owner && token.sheet);
+const xpCreature = () => table?.tokens.find(token => token.id === xpMonster.value);
+const xpTarget = () => characterTokens().find(token => token.id === xpCharacter.value);
+const ownedCharacter = () => table?.tokens.find(token => token.owner === userId && token.sheet);
+function updateOptions(select: HTMLSelectElement, options: { id: string; name: string }[], placeholder?: string): void {
+  const key = JSON.stringify(options);
+  if (select.dataset.options === key) return;
+  select.dataset.options = key;
+  const selected = new Set(Array.from(select.selectedOptions, option => option.value));
+  select.replaceChildren(...(placeholder ? [new Option(placeholder, '')] : []), ...options.map(entry => new Option(entry.name, entry.id)));
+  for (const option of Array.from(select.options)) if (selected.has(option.value)) option.selected = true;
+}
+
+function updateXpPreview(): void {
+  const target = xpTarget();
+  const sheet = target?.sheet;
+  const eligible = sheet ? xpLevel(sheetXp(sheet)) : 1;
+  $('xp-character-status').textContent = sheet ? `Nível ${sheet.level} · ${sheetXp(sheet)} XP${eligible > sheet.level ? ' · apto ao nível ' + eligible : ''}` : '';
+  $<HTMLButtonElement>('level-approve').disabled = !sheet || eligible <= sheet.level || (sheet.progression?.approved ?? 0) >= eligible;
+  const monster = xpCreature();
+  const profile = monster?.monster;
+  $('xp-lair-field').hidden = profile?.lairXp === undefined;
+  const amount = (xpLair.checked ? profile?.lairXp : undefined) ?? profile?.xp ?? 0;
+  const count = xpRecipients.selectedOptions.length;
+  const share = count ? Math.floor(amount / count) : 0;
+  $('xp-defeat-preview').textContent = monster ? `${amount} XP · ${count ? share + ' por personagem' + (amount % count ? ', +1 para os primeiros ' + amount % count : '') : 'selecione os participantes'}` : '';
+}
+
+function renderProgression(): void {
+  if (hosting) {
+    const list = characterTokens();
+    updateOptions(xpCharacter, list, 'Selecione um personagem');
+    updateOptions(xpRecipients, list);
+    updateOptions(xpMonster, table?.tokens.filter(token => token.monsterId && !token.defeated) ?? [], 'Selecione um monstro');
+    updateXpPreview();
+    $('level-status').hidden = true;
+    return;
+  }
+  const character = ownedCharacter();
+  const sheet = character?.sheet;
+  $('level-status').hidden = !sheet;
+  if (!sheet || !character) { levelDialog.close(); return; }
+  const total = sheetXp(sheet);
+  const approved = (sheet.progression?.approved ?? 0) > sheet.level;
+  const eligible = xpLevel(total) > sheet.level;
+  const next = xpThresholds[sheet.level];
+  $('level-text').textContent = `Nível ${sheet.level} · ${total} XP${approved ? ' · escolha os benefícios do próximo nível'
+    : eligible ? ' · aguardando liberação do mestre' : next ? ' · próximo nível em ' + next + ' XP' : ' · nível máximo'}`;
+  $('level-open').hidden = !approved;
+  if (!approved) {
+    lastLevelPrompt = '';
+    if (levelDialog.open) levelDialog.close();
+    return;
+  }
+  const key = `${character.id}:${sheet.level + 1}`;
+  if (lastLevelPrompt !== key || levelDialog.open && levelFormKey !== key) openLevelChoices(character);
+}
+
+function openLevelChoices(token: Token): void {
+  const sheet = token.sheet;
+  if (!sheet || (sheet.progression?.approved ?? 0) <= sheet.level) return;
+  const entry = reference?.classes.find(item => ruleKey(item.name) === ruleKey(sheet.className));
+  if (!entry) return;
+  const level = sheet.level + 1;
+  const existing = sheet.details?.notes.subclass ?? '';
+  const initial = levelRequirements(sheet, entry, level, existing);
+  const body = $('level-choices');
+  levelFormKey = lastLevelPrompt = `${token.id}:${level}`;
+  $('level-title').textContent = `${token.name} · nível ${level}`;
+  $('level-error').textContent = '';
+  body.replaceChildren();
+  const auto = document.createElement('p');
+  auto.textContent = `Ganhos da classe: ${entry.rows[level - 1]?.features ?? ''}.`;
+  body.append(auto);
+  const select = (title: string, names: string[], parent: HTMLElement, prompt = true) => {
+    const label = document.createElement('label');
+    label.className = 'field';
+    label.textContent = title;
+    const field = document.createElement('select');
+    if (prompt) { field.add(new Option('Selecione', '')); field.required = true; }
+    for (const name of names) field.add(new Option(name));
+    label.append(field);
+    parent.append(label);
+    return field;
+  };
+  const hp = select('Ganho de PV', ['Valor fixo', `Rolar d${entry.hitDie ?? 8}`], body, false);
+  const subclass = initial.subclass ? select('Subclasse', classSubclasses(entry), body) : undefined;
+  const changing = document.createElement('div');
+  body.append(changing);
+  let readChoices: () => LevelChoices = () => ({});
+  function renderChoices(): void {
+    const picked = subclass?.value ?? existing;
+    const req = levelRequirements(sheet!, entry!, level, picked);
+    changing.replaceChildren();
+    const fixed = document.createElement('p');
+    const features = entry!.abilities.filter(feature => feature.level === level && (!feature.subclass || feature.subclass === picked));
+    fixed.textContent = features.map(feature => feature.name).join(' · ');
+    if (features.length) changing.append(fixed);
+    const trained = sheet!.skills?.split(/[,;\n]/).map(value => value.trim()).filter(value => value && !progressionExpertise(sheet!).includes(value)) ?? [];
+    const expert = Array.from({ length: req.expertise }, (_, index) => select(`Especialização ${index + 1}`, trained, changing));
+    const style = req.style ? select('Estilo de luta', fightingStyles.filter(value => !sheet!.talents?.split(', ').includes(value)), changing) : undefined;
+    const featOptions = req.epic ? ['Boon of Combat Prowess', 'Boon of Skill', 'Boon of Speed'] : ['Aumentar atributos', ...originFeats.filter(value => value === 'Skilled' || !sheet!.talents?.split(', ').includes(value))];
+    const feat = req.asi || req.epic ? select('Talento ou aumento de atributo', featOptions, changing, false) : undefined;
+    const attributes = document.createElement('div');
+    if (feat) changing.append(attributes);
+    const increases = [0, 0, 0, 0, 0, 0];
+    const updateAttributes = () => {
+      increases.fill(0);
+      attributes.replaceChildren();
+      if (feat?.value !== 'Aumentar atributos' && !req.epic) return;
+      abilities.forEach((ability, index) => {
+        const cap = Math.min(req.epic ? 1 : 2, (req.epic ? 30 : 20) - sheet!.scores[index]);
+        if (cap < 1) return;
+        const field = select(`${ability} (${sheet!.scores[index]})`, Array.from({ length: cap + 1 }, (_, value) => String(value)), attributes, false);
+        field.onchange = () => { increases[index] = Number(field.value); };
+      });
+    };
+    if (feat) { feat.onchange = updateAttributes; updateAttributes(); }
+    const granted = subclassSpellNames(picked, level).filter(name => !grantedSubclassSpell(name, existing, sheet!.level));
+    if (granted.length) {
+      const line = document.createElement('p');
+      line.textContent = 'Magias concedidas: ' + granted.join(', ');
+      changing.append(line);
+    }
+    const spells = powers.filter(power => !sheet!.magic?.includes(power.id) && !grantedSubclassSpell(power.name, picked, level)
+      && canChooseSpell(power, sheet!.className, level, picked));
+    const magicFields = ([0, 1] as const).flatMap(kind => Array.from({ length: kind ? req.spells : req.cantrips }, (_, index) => {
+      const group = spells.filter(power => kind ? power.circle! > 0 : power.circle === 0);
+      const field = select(`${kind ? 'Magia' : 'Truque'} ${index + 1}`, [], changing);
+      for (const power of group) field.add(new Option(`${power.name} · ${power.circle || 'truque'}`, power.id));
+      return field;
+    }));
+    const previousBook = sheet!.spellbook ?? (sheet!.magic ?? []).filter(id => powers.some(power => power.id === id && power.circle! > 0));
+    const book = Array.from({ length: req.book }, (_, index) => {
+      const field = select(`Nova magia do grimório ${index + 1}`, [], changing);
+      for (const power of spells.filter(power => power.circle! > 0 && !previousBook.includes(power.id))) field.add(new Option(power.name, power.id));
+      return field;
+    });
+    const preparation = document.createElement('fieldset');
+    if (req.book) changing.append(preparation);
+    const rebuildPreparation = () => {
+      const checked = new Set(Array.from(preparation.querySelectorAll<HTMLInputElement>('input:checked'), input => input.value));
+      const available = new Set([...previousBook, ...book.map(field => field.value).filter(Boolean)]);
+      const group = document.createElement('legend');
+      group.textContent = `Prepare ${Math.min(req.prepared, available.size)} magia(s) do grimório`;
+      preparation.replaceChildren(group);
+      for (const power of powers.filter(power => available.has(power.id))) {
+        const label = document.createElement('label');
+        label.className = 'field';
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.value = power.id;
+        box.checked = checked.size ? checked.has(power.id) : !!sheet!.magic?.includes(power.id);
+        label.append(box, ' ' + power.name);
+        preparation.append(label);
+      }
+    };
+    if (req.book) { book.forEach(field => { field.onchange = rebuildPreparation; }); rebuildPreparation(); }
+    readChoices = () => ({ subclass: picked, hpMode: hp.selectedIndex ? 'rolled' : 'fixed', expertise: expert.map(field => field.value),
+      style: style?.value, increases, feat: feat?.value === 'Aumentar atributos' ? undefined : feat?.value, magic: magicFields.map(field => field.value),
+      spellbook: req.book ? book.map(field => field.value) : undefined,
+      prepared: req.book ? Array.from(preparation.querySelectorAll<HTMLInputElement>('input:checked'), input => input.value) : undefined });
+  }
+  if (subclass) subclass.onchange = renderChoices;
+  renderChoices();
+  levelForm.onsubmit = event => {
+    event.preventDefault();
+    send({ type: 'level:commit', id: token.id, level, choices: readChoices() });
+  };
+  if (!levelDialog.open) levelDialog.showModal();
+}
+
+xpCharacter.onchange = updateXpPreview;
+xpMonster.onchange = () => { xpLair.checked = false; updateXpPreview(); };
+xpRecipients.onchange = updateXpPreview;
+xpLair.onchange = updateXpPreview;
+$('xp-adjust').onsubmit = event => {
+  event.preventDefault();
+  const target = xpTarget();
+  if (!target?.sheet) return;
+  const amount = $<HTMLInputElement>('xp-amount').valueAsNumber;
+  const level = xpLevel(Math.max(0, sheetXp(target.sheet) + amount));
+  const loss = level < target.sheet.level;
+  if (loss && !window.confirm(`${target.name} vai do nível ${target.sheet.level} para ${level}. O jogo reduzirá os PV máximos, espaços de magia e benefícios dos níveis perdidos. Confirma?`)) return;
+  send({ type: 'xp:adjust', id: target.id, amount, reason: $<HTMLInputElement>('xp-reason').value, confirmLoss: loss });
+};
+$('xp-defeat').onsubmit = event => {
+  event.preventDefault();
+  const monster = xpCreature();
+  if (!monster || !window.confirm(`Marcar ${monster.name} como derrotado? ${$('xp-defeat-preview').textContent}`)) return;
+  send({ type: 'xp:defeat', id: monster.id, recipients: Array.from(xpRecipients.selectedOptions, option => option.value), lair: !$('xp-lair-field').hidden && xpLair.checked });
+};
+$('level-approve').onclick = () => { const target = xpTarget(); if (target) send({ type: 'level:approve', id: target.id }); };
+$('level-open').onclick = () => { const target = ownedCharacter(); if (target) openLevelChoices(target); };
+$('level-close').onclick = () => levelDialog.close();
+
 function renderTable(): void {
   if (!table) return;
+  renderProgression();
   $('starting-level').textContent = `Nível inicial: ${table.level}`;
   $<HTMLInputElement>('level').value = String(table.level);
   const notes = $<HTMLTextAreaElement>('notes');
@@ -510,7 +737,7 @@ function renderTable(): void {
     ? actor ? `Turno de ${actor.name}` : 'Turno em andamento.'
     : turn ? 'Aguardando o próximo turno.' : 'Exploração livre';
   $('turn-master').hidden = !hosting || !scene;
-  if (hosting && scene) renderTurnOrder(scene, tokens.filter(token => token.sheet && !token.needsSheet));
+  if (hosting && scene) renderTurnOrder(scene, tokens.filter(token => token.sheet && !token.needsSheet && !token.defeated));
   $('turn-exit').hidden = !hosting || !turn;
   renderPowers(selected);
   $('token-actions').hidden = !hosting || !selectedToken;
@@ -566,10 +793,11 @@ function renderTable(): void {
     const button = document.createElement('button');
     button.className = token.hidden ? 'token hidden-token' : 'token';
     button.classList.toggle('current-turn', token.id === actor?.id);
+    button.classList.toggle('defeated-token', !!token.defeated);
     button.style.left = `${token.x * 100}%`;
     button.style.top = `${token.y * 100}%`;
     button.textContent = token.name;
-    button.title = token.name;
+    button.title = token.name + (token.defeated ? ' · Derrotado' : '');
     button.setAttribute('aria-pressed', String(selectedToken === token.id));
     button.onclick = event => {
       if (placement || (!hosting && token.owner !== userId)) return;
@@ -706,6 +934,8 @@ function ruleKey(name: string): string {
   return entry ? normalizeRule(entry.name) : key;
 }
 const spellLevel = (power: Power, className: string) => power.levels?.[ruleKey(className)] ?? Infinity;
+const canChooseSpell = (power: Power, className: string, level: number, subclass: string) => !!power.spell
+  && (grantedSubclassSpell(power.name, subclass, level) || spellAvailable(power.levels?.mago ?? Infinity, spellLevel(power, className), power.circle ?? 0, subclass, level));
 
 function ruleCard(title: string, paragraphs: string[]): HTMLDetailsElement {
   const card = document.createElement('details');
@@ -781,17 +1011,24 @@ function renderPowers(token?: Token): void {
   const bar = $('power-bar');
   const sheet = token?.sheet;
   const key = JSON.stringify([hosting, token?.id, sheet?.className, sheet?.species, sheet?.background, sheet?.level,
-    sheet?.magic, sheet?.talents, sheet?.details?.notes.subclass, sheet?.details?.notes.traits, powers.length, skills.length]);
+    sheet?.magic, sheet?.talents, sheet?.details, powers.length, skills.length]);
   if (bar.dataset.actor === key) return;
   bar.dataset.actor = key;
   bar.replaceChildren();
   bar.hidden = !token || !sheet;
   if (!token || !sheet) return;
   const species = ruleKey(sheet.species);
-  const entries = powers.filter(power => sheet.level >= power.minLevel
-    && (!power.spell || (sheet.magic?.includes(power.id) && spellLevel(power, sheet.className) <= sheet.level))
-    && (power.classes.includes(ruleKey(sheet.className)) || power.species === species || (power.species === 'anao' && species === 'dwarf')));
+  const entries = powers.filter(power => power.spell
+    ? sheet.magic?.includes(power.id) && canChooseSpell(power, sheet.className, sheet.level, sheet.details?.notes.subclass ?? '')
+    : sheet.level >= power.minLevel && (power.classes.includes(ruleKey(sheet.className)) || power.species === species || (power.species === 'anao' && species === 'dwarf')));
   bar.hidden = !entries.length && !skills.length;
+  const remaining = sheet.details?.slots.flatMap((slot, index) =>
+    slot.total > 0 ? [`${index + 1}º círculo: ${slot.total - slot.spent}/${slot.total}`] : []) ?? [];
+  if (ruleKey(sheet.className) === 'guerreiro') {
+    const uses = secondWindUses(sheet.level);
+    remaining.push(`Second Wind: ${uses - (sheet.details?.counters.secondWindSpent ?? 0)}/${uses}`);
+  }
+  if (remaining.length) bar.append(ruleCard('Recursos disponíveis', remaining));
   if (skills.length) {
     const form = document.createElement('form');
     const select = document.createElement('select');
@@ -814,7 +1051,10 @@ function renderPowers(token?: Token): void {
     const card = power.spell ? spellCard(power, hosting ? undefined : sheet.className) : ruleCard(power.name, [power.requirements, power.description]);
     const launch = document.createElement('button');
     launch.textContent = 'Usar na mesa';
-    launch.onclick = () => send({ type: 'power:use', id: token.id, power: power.id });
+    launch.onclick = () => {
+      if ((power.circle || power.id === 'second-wind') && !window.confirm(`Confirmar o uso de ${power.name}?`)) return;
+      send({ type: 'power:use', id: token.id, power: power.id });
+    };
     card.append(launch);
     bar.append(card);
   }
@@ -832,7 +1072,16 @@ function renderPowers(token?: Token): void {
   if (characterClass) {
     const card = ruleCard('Características de classe', []);
     card.append(...characterClass.abilities.filter(feature => (feature.level ?? 0) <= sheet.level
-      && (!feature.subclass || normalizeRule(feature.subclass) === subclass)).map(featureCard));
+      && (!feature.subclass || normalizeRule(feature.subclass) === subclass)).map(feature => {
+      const detail = featureCard(feature);
+      if (feature.subclass) {
+        const button = document.createElement('button');
+        button.textContent = 'Declarar uso na mesa';
+        button.onclick = () => send({ type: 'feature:declare', id: token.id, feature: feature.name });
+        detail.append(button);
+      }
+      return detail;
+    }));
     bar.append(card);
   }
   const speciesEntry = reference?.species.find(entry => [ruleKey(entry.name), ruleKey(entry.english)].includes(species)
@@ -1042,6 +1291,112 @@ for (const [index, name] of abilities.entries()) {
   $<HTMLSelectElement>('weapon-ability').add(new Option(name, String(index)));
 }
 const sheetField = (name: string) => sheetForm.elements.namedItem(name) as HTMLInputElement | HTMLTextAreaElement;
+let guided = false;
+let savedCreation: CreationChoices | undefined;
+const creationOptions = $('creation-options');
+let creationGroup: HTMLElement = creationOptions;
+function addCreationGroup(title: string): void {
+  const group = document.createElement('fieldset');
+  const legend = document.createElement('legend');
+  legend.textContent = title;
+  creationGroup = document.createElement('div');
+  creationGroup.className = 'sheet-fields';
+  group.append(legend, creationGroup);
+  creationOptions.append(group);
+}
+const creationValues = new Map<string, string>();
+const classForSheet = () => reference?.classes.find(entry => ruleKey(entry.name) === ruleKey(sheetField('className').value));
+const creationLevel = () => Number(sheetField('level').value) || 1;
+const speciesForSheet = () => {
+  const name = ruleKey(sheetField('species').value);
+  return reference?.species.find(entry => [ruleKey(entry.name), ruleKey(entry.english)].includes(name))?.english.toLowerCase()
+    ?? (['elfo drow', 'elfo da floresta'].includes(name) ? name : '');
+};
+const subclassesFor = () => {
+  const entry = classForSheet();
+  return entry && creationLevel() >= 3 ? classSubclasses(entry) : [];
+};
+function creationSelect(key: string, title: string, values: string[], first = ''): void {
+  const label = document.createElement('label');
+  label.className = 'field';
+  label.textContent = title;
+  const select = document.createElement('select');
+  select.replaceChildren(...(first ? [] : [new Option('Selecione', '')]), ...values.map(value => new Option(value)));
+  const saved = creationValues.get(key);
+  select.value = saved && values.includes(saved) ? saved : first;
+  creationValues.set(key, select.value);
+  select.dataset.choice = key;
+  select.onchange = () => {
+    creationValues.set(key, select.value);
+    renderCreationOptions();
+    if (key === 'subclass') renderMagic(checkedMagic());
+    creationOptions.querySelector<HTMLSelectElement>(`[data-choice="${key}"]`)?.focus();
+    renderDerived();
+  };
+  label.append(select);
+  creationGroup.append(label);
+}
+
+function numberedChoices(prefix: string, title: string, options: string[], count: number): string[] {
+  const selected = Array.from({ length: count }, (_, index) => creationValues.get(prefix + index) ?? '');
+  for (let index = 0; index < count; index++) {
+    creationSelect(prefix + index, `${title} ${index + 1} de ${count}`, options.filter(value =>
+      !selected.some((chosen, other) => other !== index && chosen === value)));
+  }
+  return Array.from({ length: count }, (_, index) => creationValues.get(prefix + index) ?? '');
+}
+
+function renderCreationOptions(): void {
+  if (!guided) return;
+  creationOptions.replaceChildren();
+  const characterClass = classForSheet()?.english ?? '';
+  const training = classTraining[characterClass];
+  const background = sheetField('background').value;
+  const origin = backgrounds[background];
+  const level = creationLevel();
+  addCreationGroup('Atributos');
+  const methods = ['Conjunto padrão', 'Compra de pontos', 'Valores rolados na mesa'];
+  creationSelect('method', 'Método de atributos', methods, methods[0]);
+  creationSelect('increases', 'Aumentos do antecedente', increaseChoices(background).map(entry => entry.label));
+  addCreationGroup('Perícias e treinamento');
+  const fromClass = training ? (training.skills === '*' ? skills : training.skills.split(',')) : [];
+  const selectedSkills = numberedChoices('skill', 'Perícia da classe', fromClass.filter(value => !origin?.skills.includes(value)), training?.count ?? 0);
+  const granted = origin?.skills ?? [];
+  const fromSpecies = speciesSkills(speciesForSheet(), skills).filter(value => !granted.includes(value) && !selectedSkills.includes(value));
+  if (fromSpecies.length) creationSelect('speciesSkill', 'Perícia da espécie', fromSpecies);
+  else creationValues.delete('speciesSkill');
+  const trained = [...granted, ...selectedSkills, creationValues.get('speciesSkill') ?? ''].filter(Boolean);
+  numberedChoices('expertise', 'Especialização', trained, expertiseCount(characterClass, level));
+  if (speciesForSheet() === 'human') creationSelect('speciesFeat', 'Talento de origem do Humano', originFeats.filter(feat => feat !== origin?.feat || feat === 'Skilled'));
+  else creationValues.delete('speciesFeat');
+  numberedChoices('language', 'Idioma além de Comum', commonLanguages, 2);
+  if (origin && toolChoices[origin.tool]) creationSelect('tool', 'Ferramenta do antecedente', toolChoices[origin.tool]);
+  else creationValues.delete('tool');
+  if (styleAvailable(characterClass, level)) creationSelect('style', 'Estilo de luta', fightingStyles);
+  else creationValues.delete('style');
+  const subclasses = subclassesFor();
+  if (subclasses.length) creationSelect('subclass', 'Subclasse', subclasses, subclasses.length === 1 ? subclasses[0] : '');
+  else creationValues.delete('subclass');
+  addCreationGroup('Equipamento');
+  creationSelect('armor', 'Armadura equipada', Object.keys(armorCatalog), 'Sem armadura');
+  creationSelect('weapon', 'Arma equipada (opcional)', weaponNames);
+  if (creationValues.get('weapon')) creationSelect('weaponAbility', 'Atributo da arma quando houver escolha', ['Força', 'Destreza'], 'Força');
+}
+
+function currentCreation(): CreationChoices {
+  const get = (key: string) => creationValues.get(key) ?? '';
+  const characterClass = classForSheet()?.english ?? '';
+  const background = sheetField('background').value;
+  const many = (prefix: string, count: number) => Array.from({ length: count }, (_, index) => get(prefix + index));
+  return {
+    method: get('method') === 'Compra de pontos' ? 'point-buy' : get('method') === 'Valores rolados na mesa' ? 'manual' : 'standard',
+    baseScores: abilities.map((_, index) => Number(sheetField('score' + index).value)),
+    increases: increaseChoices(background).find(entry => entry.label === get('increases'))?.values ?? [0, 0, 0, 0, 0, 0],
+    classSkills: many('skill', classTraining[characterClass]?.count ?? 0), speciesSkill: get('speciesSkill'),
+    expertise: many('expertise', expertiseCount(characterClass, creationLevel())), languages: many('language', 2),
+    tool: get('tool') || backgrounds[background]?.tool || '', armor: get('armor'), fightingStyle: get('style'), subclass: get('subclass'), speciesFeat: get('speciesFeat'),
+  };
+}
 const frontTextFields = {
   subclass: 'Subclasse', size: 'Tamanho', saveProficiencies: 'Salvaguardas proficientes', armorTraining: 'Treinamento em armaduras',
   weapons: 'Proficiência em armas', tools: 'Proficiência em ferramentas', traits: 'Traços de espécie e características',
@@ -1050,7 +1405,7 @@ const backTextFields = {
   spellAbility: 'Atributo de conjuração', appearance: 'Aparência', story: 'História e personalidade',
   equipment: 'Equipamento', attunement: 'Itens sintonizados',
 };
-const frontNumbers = { xp: 'XP', tempHp: 'PV temporários', hitDiceSpent: 'Dados de Vida gastos',
+const frontNumbers = { xp: 'XP', tempHp: 'PV temporários', hitDiceSpent: 'Dados de Vida gastos', secondWindSpent: 'Usos gastos de Second Wind',
   deathSuccess: 'Salvaguardas contra morte · sucessos', deathFailure: 'Salvaguardas contra morte · falhas' };
 const backNumbers = { cp: 'PC', sp: 'PP', ep: 'PE', gp: 'PO', pp: 'PL' };
 function addSheetFields(parent: string, fields: Record<string, string>, numeric = false): void {
@@ -1085,7 +1440,8 @@ for (let index = 1; index <= 9; index++) {
 $('sheet-page-one').onclick = () => $('sheet-front').scrollIntoView({ block: 'start' });
 $('sheet-page-two').onclick = () => $('sheet-back').scrollIntoView({ block: 'start' });
 $('standard-scores').onclick = () => {
-  [15, 14, 13, 12, 10, 8].forEach((score, index) => { sheetField('score' + index).value = String(score); });
+  standardScores.forEach((score, index) => { sheetField('score' + index).value = String(score); });
+  if (guided) { creationValues.set('method', 'Conjunto padrão'); renderCreationOptions(); }
   renderDerived();
 };
 $('starting-hp').onclick = () => {
@@ -1103,11 +1459,48 @@ function renderDerived(): void {
   const level = Number(sheetField('level').value) || 1;
   const className = ruleKey(sheetField('className').value);
   const classEntry = reference?.classes.find(entry => ruleKey(entry.name) === className);
-  const row = classEntry?.rows[level - 1];
-  const bonus = row?.bonus ?? 2 + Math.floor((level - 1) / 4);
-  const modifiers = abilities.map((_, index) => Math.floor(((Number(sheetField('score' + index).value) || 10) - 10) / 2));
+  const bonus = classEntry?.rows[level - 1]?.bonus ?? 2 + Math.floor((level - 1) / 4);
+  const choice = guided ? currentCreation() : undefined;
+  const origin = backgrounds[sheetField('background').value];
+  if (choice) {
+    const scores = choice.baseScores.map((value, index) => (value || 10) + choice.increases[index]);
+    const training = classTraining[classEntry?.english ?? ''];
+    const trained = [...(origin?.skills ?? []), ...choice.classSkills, choice.speciesSkill].filter(Boolean);
+    sheetField('skills').value = trained.join(', ');
+    sheetField('saveProficiencies').value = training?.saves.map(index => abilities[index]).join(', ') ?? '';
+    sheetField('languages').value = ['Comum', ...choice.languages.filter(Boolean), ...(classEntry?.english === 'Rogue' ? ['Gíria dos Ladrões'] : classEntry?.english === 'Druid' ? ['Druídico'] : [])].join(', ');
+    sheetField('talents').value = [origin?.feat, choice.speciesFeat, choice.fightingStyle].filter(Boolean).join(', ');
+    sheetField('subclass').value = choice.subclass;
+    if (classEntry?.hitDie) {
+      const hp = initialHp(classEntry.hitDie, level, scores[2], speciesForSheet() === 'dwarf', origin?.feat === 'Tough' || choice.speciesFeat === 'Tough')
+        + (choice.subclass === 'Draconic Sorcery' ? level : 0);
+      sheetField('hp').value = sheetField('maxHp').value = String(hp);
+    }
+    const shield = $<HTMLInputElement>('sheet-shield').checked;
+    const armorTraining = training?.armor ?? '';
+    const armor = armorCatalog[choice.armor];
+    const warning = armor?.type && !armorTraining.includes(armor.type) || shield && !armorTraining.includes('+');
+    sheetField('armor').value = String(armorClass(scores, choice.armor, shield, classEntry?.english ?? '', choice.fightingStyle === 'Defense', choice.subclass));
+    sheetField('speed').value = String(startingSpeed(speciesForSheet(), classEntry?.english ?? '', level, choice.armor, shield));
+    const points = choice.baseScores.reduce((sum, score) => sum + (pointCosts[score - 8] ?? 0), 0);
+    const weapon = catalogWeapon(creationValues.get('weapon') ?? '', creationValues.get('weaponAbility') === 'Destreza' ? 1 : 0, classEntry?.english ?? '');
+    sheetField('weaponName').value = weapon?.name ?? '';
+    sheetField('weaponDice').value = weapon?.dice ?? '';
+    $<HTMLSelectElement>('weapon-ability').value = String(weapon?.ability ?? 0);
+    $<HTMLInputElement>('weapon-proficiency').checked = weapon?.proficient ?? false;
+    $('creation-summary').textContent = [
+      origin && `Origem: ${origin.skills.join(', ')} · ${origin.feat}`,
+      choice.tool && !choice.tool.startsWith('@') && `Ferramenta: ${choice.tool}`,
+      `Atributos finais: ${scores.join(' / ')}`, `PV: ${sheetField('hp').value} · CA: ${sheetField('armor').value}`,
+      choice.method === 'point-buy' && `Pontos gastos: ${points}/27`, warning && 'Você escolheu equipamento sem treinamento.',
+      weapon && `${weapon.name}: ${weapon.dice} · ${abilities[weapon.ability]}${weapon.proficient ? ' · Proficiente' : ''}`,
+    ].filter(Boolean).join(' · ');
+  }
+  const modifiers = abilities.map((_, index) => Math.floor(((Number(sheetField('score' + index).value) || 10) + (choice?.increases[index] ?? 0) - 10) / 2));
   const proficiencies = sheetField('skills').value.split(/[,;\n]/).map(normalizeRule);
   const saves = sheetField('saveProficiencies').value.split(/[,;\n]/).map(normalizeRule);
+  const saved = table?.tokens.find(token => token.id === sheetToken)?.sheet ?? table?.archivedCharacters?.find(token => token.id === sheetToken)?.sheet;
+  const expertise = choice?.expertise ?? (saved ? progressionExpertise(saved) : savedCreation?.expertise) ?? [];
   const signed = (value: number) => (value >= 0 ? '+' : '') + value;
   for (const [index, ability] of abilities.entries()) {
     const trained = saves.includes(normalizeRule(ability));
@@ -1116,14 +1509,21 @@ function renderDerived(): void {
     list.replaceChildren(...skills.filter(skill => skillDetails[skill]?.startsWith(ability + ' por padrão.')).map(skill => {
       const line = document.createElement('div');
       const proficient = proficiencies.includes(normalizeRule(skill));
-      line.textContent = `${skill} ${signed(modifiers[index] + (proficient ? bonus : 0))}`;
+      const expert = expertise.includes(skill);
+      const untrained = classEntry?.english === 'Bard' && level >= 2 ? Math.floor(bonus / 2) : 0;
+      line.textContent = `${skill} ${signed(modifiers[index] + (proficient ? bonus * (expert ? 2 : 1) : untrained))}`;
       return line;
     }));
   }
-  const passive = 10 + modifiers[4] + (proficiencies.includes('perception') || proficiencies.includes('percepcao') ? bonus : 0);
-  $('sheet-derived').textContent = `Proficiência +${bonus} · Iniciativa ${signed(modifiers[1])} · Percepção passiva ${passive}${classEntry?.hitDie ? ` · Dados de Vida: ${level}d${classEntry.hitDie}` : ''}`;
+  const expertPerception = expertise.includes('Perception');
+  const passive = 10 + modifiers[4] + (proficiencies.includes('perception') || proficiencies.includes('percepcao')
+    ? bonus * (expertPerception ? 2 : 1)
+    : classEntry?.english === 'Bard' && level >= 2 ? Math.floor(bonus / 2) : 0);
+  const initiative = modifiers[1] + (sheetField('talents').value.split(',').some(feat => feat.trim() === 'Alert') ? bonus : 0)
+    + (level >= 3 && sheetField('subclass').value === 'Gloom Stalker' ? modifiers[4] : 0);
+  $('sheet-derived').textContent = `Proficiência +${bonus} · Iniciativa ${signed(initiative)} · Percepção passiva ${passive}${classEntry?.hitDie ? ` · Dados de Vida: ${level}d${classEntry.hitDie}` : ''}`;
   for (let index = 1; index <= 9; index++) {
-    const total = row?.slots[index - 1] ?? (row?.pactCircle === index ? row.pactSlots ?? 0 : 0);
+    const total = spellSlots(classEntry, level, choice?.subclass ?? sheetField('subclass').value)[index - 1];
     $('slot-total-' + index).textContent = ` de ${total}`;
     const field = sheetField('slot' + index) as HTMLInputElement;
     field.max = String(total);
@@ -1132,7 +1532,7 @@ function renderDerived(): void {
   const spellChoices: Record<string, number> = { bardo: 5, bruxo: 5, clerigo: 4, druida: 4,
     feiticeiro: 5, mago: 3, paladino: 5, patrulheiro: 4 };
   const override = abilities.findIndex(ability => normalizeRule(ability) === normalizeRule(sheetField('spellAbility').value));
-  const index = override >= 0 ? override : spellChoices[className];
+  const index = override >= 0 ? override : arcaneSubclass(choice?.subclass ?? sheetField('subclass').value) ? 3 : spellChoices[className];
   $('spell-derived').textContent = index === undefined ? 'Conjuração conforme as características escolhidas.'
     : `${abilities[index]} · Modificador ${modifiers[index] >= 0 ? '+' : ''}${modifiers[index]} · CD ${8 + bonus + modifiers[index]} · Ataque mágico ${bonus + modifiers[index] >= 0 ? '+' : ''}${bonus + modifiers[index]}`;
 }
@@ -1170,26 +1570,87 @@ function renderMonsterProfile(token: Token): void {
   profile.append(details);
 }
 const checkedMagic = () => Array.from(document.querySelectorAll<HTMLInputElement>('#magic-choices input:checked'), input => input.value);
+const checkedSpellbook = () => Array.from(document.querySelectorAll<HTMLInputElement>('#spellbook-choices input:checked'), input => input.value);
+const selectionProgress = (title: string, selected: number, limit: number) => {
+  const remaining = limit - selected;
+  return `${title}: ${selected} de ${limit} selecionados · ${remaining < 0 ? 'desmarque ' + -remaining : 'faltam ' + remaining}`;
+};
+function limitSelections(fields: HTMLInputElement[], limit: number): number {
+  const count = fields.filter(field => field.checked).length;
+  for (const field of fields) field.disabled = !field.checked && count >= limit;
+  return count;
+}
+function refreshSpellbookProgress(): void {
+  if (!guided) return;
+  const limit = 6 + 2 * (creationLevel() - 1);
+  const count = limitSelections(Array.from($('spellbook-choices').querySelectorAll<HTMLInputElement>('input')), limit);
+  $('spellbook-limit').textContent = selectionProgress('Grimório', count, limit);
+}
+function refreshMagicProgress(): void {
+  if (!guided) return;
+  const [cantripLimit, spellLimit] = spellLimits(classForSheet(), creationLevel(), creationValues.get('subclass') ?? '');
+  const choices = $('magic-choices');
+  const cantrips = limitSelections(Array.from(choices.querySelectorAll<HTMLInputElement>('[data-magic-kind="cantrip"]')), cantripLimit);
+  const spells = limitSelections(Array.from(choices.querySelectorAll<HTMLInputElement>('[data-magic-kind="spell"]')), spellLimit);
+  const granted = choices.querySelectorAll('[data-magic-kind="granted"]').length;
+  $('magic-limit').textContent = [
+    selectionProgress('Truques', cantrips, cantripLimit), selectionProgress('Magias preparadas', spells, spellLimit),
+    granted ? `${granted} concedidas pela subclasse, fora do limite` : '',
+  ].filter(Boolean).join(' | ');
+}
+function renderSpellbook(selected: string[], readOnly = false): void {
+  const wizard = classForSheet()?.english === 'Wizard';
+  const level = creationLevel();
+  $('sheet-spellbook').hidden = !wizard || !guided && !selected.length;
+  $('spellbook-limit').textContent = '';
+  const available = powers.filter(power => wizard && power.circle! > 0
+    && (guided ? canChooseSpell(power, 'Mago', level, '') : selected.includes(power.id)));
+  $('spellbook-choices').replaceChildren(...available.map(power => {
+    const label = document.createElement('label');
+    label.className = 'field';
+    const field = document.createElement('input');
+    field.type = 'checkbox';
+    field.value = power.id;
+    field.checked = selected.includes(power.id);
+    field.disabled = readOnly || !guided;
+    field.onchange = () => { refreshSpellbookProgress(); renderMagic(checkedMagic()); };
+    label.append(field, ` ${power.name} · ${power.circle}º círculo`);
+    return label;
+  }));
+  if (wizard) refreshSpellbookProgress();
+}
 function renderMagic(selected: string[], readOnly = false): void {
   const className = normalizeRule(sheetField('className').value);
   const level = Number(sheetField('level').value);
-  const spells = powers.filter(power => power.spell && spellLevel(power, className) <= level
+  const subclass = guided ? creationValues.get('subclass') ?? '' : sheetField('subclass').value;
+  const wizardBook = guided && classForSheet()?.english === 'Wizard' ? new Set(checkedSpellbook()) : undefined;
+  const spells = powers.filter(power => canChooseSpell(power, className, level, subclass)
+    && (!wizardBook || power.circle === 0 || wizardBook.has(power.id))
     && (!readOnly || selected.includes(power.id)));
-  $('sheet-magic').hidden = !spells.length;
+  const [cantrips, prepared] = spellLimits(classForSheet(), level, subclass);
+  $('sheet-magic').hidden = !spells.length && (!guided || !cantrips && !prepared);
+  $('magic-limit').textContent = '';
   $('magic-choices').replaceChildren(...spells.map(spell => {
     const label = document.createElement('label');
     label.className = 'field';
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.value = spell.id;
-    box.checked = selected.includes(spell.id);
-    box.disabled = readOnly;
-    label.append(box, ` ${spell.name} (${spell.circle === 0 ? 'truque' : `${spell.circle}º círculo`})`);
+    const granted = grantedSubclassSpell(spell.name, subclass, level);
+    box.checked = granted || selected.includes(spell.id);
+    box.disabled = readOnly || granted;
+    box.dataset.magicKind = granted ? 'granted' : spell.circle === 0 ? 'cantrip' : 'spell';
+    box.onchange = refreshMagicProgress;
+    label.append(box, ` ${spell.name} (${spell.circle === 0 ? 'truque' : `${spell.circle}º círculo`})${granted ? ' · concedida pela subclasse' : ''}`);
     return label;
   }));
+  refreshMagicProgress();
 }
-sheetField('className').oninput = () => renderMagic(checkedMagic());
-sheetField('level').oninput = () => renderMagic(checkedMagic());
+for (const field of ['className', 'level', 'background', 'species']) sheetField(field).oninput = () => {
+  renderCreationOptions();
+  if (field === 'className' || field === 'level') { renderSpellbook(checkedSpellbook()); renderMagic(checkedMagic()); }
+};
+sheetField('subclass').oninput = () => renderMagic(checkedMagic());
 $('open-sheet').onclick = () => {
   const token = table?.tokens.find(entry => entry.id === selectedToken);
   if (token) openSheet(token);
@@ -1199,7 +1660,7 @@ function openSheet(token: Token): void {
   sheetToken = token.id;
   const sheet: Sheet = token.sheet ?? { level: table?.level ?? 1, className: '', species: '', background: '',
     scores: [10, 10, 10, 10, 10, 10], hp: 8, maxHp: 8, armor: 10, speed: 30, notes: '' };
-  const { scores, weapon, magic, details, ...fields } = sheet;
+  const { scores, weapon, magic, spellbook, details, creation: storedChoices, progression: storedProgress, ...fields } = sheet;
   for (const [name, value] of Object.entries(fields)) sheetField(name).value = String(value);
   sheetField('className').value = reference?.classes.find(entry => ruleKey(entry.name) === ruleKey(sheet.className))?.name ?? sheet.className;
   const species = ruleKey(sheet.species);
@@ -1209,6 +1670,11 @@ function openSheet(token: Token): void {
   for (const name of ['alignment', 'languages', 'skills', 'talents'] as const) sheetField(name).value = sheet[name] ?? '';
   sheetField('skills').value = (sheet.skills ?? '').split(/[,;\n]/).map(name => skillAliases[normalizeRule(name)] ?? name.trim()).join(', ');
   const readOnly = !hosting && !!token.sheet;
+  guided = !hosting && !token.sheet;
+  savedCreation = storedChoices;
+  creationValues.clear();
+  $('guided-creation').hidden = !guided;
+  showSheetIssues([]);
   for (const field of Array.from(sheetForm.elements)) {
     if (field instanceof HTMLTextAreaElement) field.readOnly = readOnly;
     if (field instanceof HTMLSelectElement) field.disabled = readOnly;
@@ -1220,15 +1686,27 @@ function openSheet(token: Token): void {
   $('sheet-readonly').hidden = !readOnly;
   $('save-sheet').hidden = readOnly;
   $('standard-scores').hidden = readOnly;
-  $('starting-hp').hidden = readOnly;
+  $('starting-hp').hidden = readOnly || guided;
   for (const name of ['className', 'species', 'background']) sheetField(name).required = !readOnly && (!!token.needsSheet || !hosting);
-  renderMagic(magic ?? [], readOnly);
   scores.forEach((score, index) => { sheetField('score' + index).value = String(score); });
   for (const key of sheetNotes) sheetField(key).value = details?.notes[key] ?? '';
   for (const key of sheetCounters) sheetField(key).value = String(details?.counters[key] ?? 0);
   for (let index = 1; index <= 9; index++) sheetField('slot' + index).value = String(details?.slots[index - 1]?.spent ?? 0);
   $<HTMLInputElement>('sheet-inspiration').checked = details?.inspiration ?? false;
   $<HTMLInputElement>('sheet-shield').checked = details?.shield ?? false;
+  for (const name of ['languages', 'skills', 'talents', 'hp', 'maxHp', 'armor', ...Object.keys(frontTextFields), ...Object.keys(frontNumbers), 'spellAbility']) {
+    const field = sheetField(name);
+    field.parentElement!.hidden = guided;
+  }
+  sheetField('secondWindSpent').parentElement!.hidden = guided || classForSheet()?.english !== 'Fighter';
+  for (const counter of ['deathSuccess', 'deathFailure']) sheetField(counter).parentElement!.hidden = guided || readOnly && sheet.hp > 0;
+  $('sheet-slots').hidden = guided;
+  $('sheet-spellbook').hidden = !guided && !spellbook?.length;
+  renderSpellbook(spellbook ?? [], readOnly);
+  sheetField('weaponName').closest('details')!.hidden = guided;
+  $('sheet-inspiration').parentElement!.hidden = guided;
+  renderCreationOptions();
+  renderMagic(magic ?? [], readOnly);
   renderDerived();
   renderMonsterProfile(token);
   $('sheet-title').textContent = token.name;
@@ -1246,13 +1724,86 @@ function openSheet(token: Token): void {
   sheetDialog.scrollTop = 0;
 }
 $('close-sheet').onclick = () => sheetDialog.close();
-sheetDialog.onclose = () => { sheetToken = ''; };
+type SheetIssue = { message: string; target?: HTMLElement };
+let sheetSaveTimer: number | undefined;
+function finishSheetSave(): void {
+  window.clearTimeout(sheetSaveTimer);
+  sheetSaveTimer = undefined;
+  const button = $<HTMLButtonElement>('save-sheet');
+  button.disabled = false;
+  button.textContent = 'Salvar ficha';
+}
+sheetDialog.onclose = () => { sheetToken = ''; finishSheetSave(); };
+function focusSheetIssue(target?: HTMLElement): void {
+  if (target && !target.isConnected && target.dataset.choice) target = guidedIssueTarget(target.dataset.choice);
+  if (!target) return;
+  for (let parent = target.parentElement; parent; parent = parent.parentElement) {
+    if (parent instanceof HTMLDetailsElement) parent.open = true;
+  }
+  if (target.tabIndex < 0) target.tabIndex = -1;
+  target.scrollIntoView({ block: 'center' });
+  target.focus({ preventScroll: true });
+}
+function showSheetIssues(issues: SheetIssue[]): void {
+  const list = $('sheet-errors-list');
+  sheetForm.querySelectorAll('[aria-invalid=true]').forEach(field => field.removeAttribute('aria-invalid'));
+  list.replaceChildren(...issues.map(issue => {
+    const row = document.createElement('li');
+    if (!issue.target) { row.textContent = issue.message; return row; }
+    issue.target.setAttribute('aria-invalid', 'true');
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = issue.message;
+    button.onclick = () => focusSheetIssue(issue.target);
+    row.append(button);
+    return row;
+  }));
+  $('sheet-errors').hidden = !issues.length;
+}
+function guidedIssueTarget(field: string): HTMLElement | undefined {
+  const exact = creationOptions.querySelector<HTMLElement>(`[data-choice="${field}"]`);
+  if (exact) return exact;
+  const named = sheetForm.elements.namedItem(field);
+  if (named instanceof HTMLElement && !named.closest('[hidden]')) return named;
+  const group = Array.from(creationOptions.querySelectorAll<HTMLSelectElement>(`[data-choice^="${field}"]`));
+  return group.find(select => !select.value) ?? group[0];
+}
 sheetForm.onsubmit = event => {
   event.preventDefault();
   const token = table?.tokens.find(entry => entry.id === sheetToken)
     ?? table?.archivedCharacters?.find(entry => entry.id === sheetToken);
-  if (!token || (!hosting && token.sheet)) return;
+  if (!token || (!hosting && token.sheet) || sheetSaveTimer !== undefined) return;
   const value = (name: string) => sheetField(name).value;
+  const issues: SheetIssue[] = [];
+  const add = (message: string, target?: HTMLElement) => {
+    if (target && issues.some(issue => issue.target === target)) return;
+    issues.push({ message, target });
+  };
+  for (const field of Array.from(sheetForm.elements)) {
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement || field instanceof HTMLTextAreaElement)
+      || !field.willValidate || field.closest('[hidden]')) continue;
+    const missing = field.required && !field.value.trim();
+    if (!missing && field.validity.valid) continue;
+    const title = field.labels?.[0]?.childNodes[0]?.textContent?.trim() || 'Campo da ficha';
+    add(missing ? `${title}: preencha este campo.` : `${title}: ${field.validationMessage}`, field);
+  }
+  const creation = guided ? currentCreation() : undefined;
+  if (creation) {
+    if (value('alignment') && !alignments.includes(value('alignment'))) add('Escolha um alinhamento da lista ou deixe em branco.', sheetField('alignment'));
+    for (const issue of creationIssues(creation, value('background'), classForSheet()?.english ?? '', creationLevel(), skills, speciesForSheet(), subclassesFor())) {
+      add(issue.message, guidedIssueTarget(issue.field));
+    }
+    const level = creationLevel();
+    const [cantrips, prepared] = spellLimits(classForSheet(), level, creation.subclass);
+    const selected = powers.filter(power => checkedMagic().includes(power.id) && !grantedSubclassSpell(power.name, creation.subclass, level));
+    const bookLimit = 6 + 2 * (level - 1);
+    const bookCount = checkedSpellbook().length;
+    const cantripCount = selected.filter(power => power.circle === 0).length;
+    const spellCount = selected.filter(power => power.circle! > 0).length;
+    if (classForSheet()?.english === 'Wizard' && bookCount !== bookLimit) add(selectionProgress('Grimório', bookCount, bookLimit), $('sheet-spellbook'));
+    if (cantripCount !== cantrips) add(selectionProgress('Truques', cantripCount, cantrips), $('magic-choices').querySelector<HTMLElement>('[data-magic-kind="cantrip"]:enabled') ?? $('sheet-magic'));
+    if (spellCount !== prepared) add(selectionProgress('Magias preparadas', spellCount, prepared), $('magic-limit'));
+  }
   const hp = Number(value('hp'));
   const maxHp = Number(value('maxHp'));
   const weaponName = value('weaponName').trim();
@@ -1263,28 +1814,33 @@ sheetForm.onsubmit = event => {
     inspiration: $<HTMLInputElement>('sheet-inspiration').checked, shield: $<HTMLInputElement>('sheet-shield').checked,
     slots: Array.from({ length: 9 }, (_, index) => ({ total: 0, spent: Number(value('slot' + (index + 1))) })),
   };
-  if (hp > maxHp) {
-    sheetField('hp').setCustomValidity('Os PV atuais não podem ultrapassar os PV máximos.');
-    sheetField('hp').reportValidity();
-    return;
-  }
+  if (hp > maxHp) add('Os PV atuais não podem ultrapassar os PV máximos.', sheetField('hp'));
   const damage = dice.match(/^(\d{0,2})d(\d{1,4})$/i);
   if (weaponName && (!damage || Number(damage[1] || 1) < 1 || Number(damage[2]) < 2)) {
-    sheetField('weaponDice').setCustomValidity('Informe os dados de dano, como 1d8.');
-    sheetField('weaponDice').reportValidity();
+    add('Informe os dados de dano da arma, como 1d8.', sheetField('weaponDice'));
+  }
+  showSheetIssues(issues);
+  if (issues.length) {
+    focusSheetIssue(issues[0].target);
     return;
   }
+  const button = $<HTMLButtonElement>('save-sheet');
+  button.disabled = true;
+  button.textContent = 'Salvando…';
+  sheetSaveTimer = window.setTimeout(() => {
+    finishSheetSave();
+    showSheetIssues([{ message: 'A mesa não confirmou o salvamento. Confira a conexão e tente novamente.' }]);
+  }, 8000);
   act({ kind: 'sheet', id: sheetToken, sheet: {
     characterName: value('characterName'), alignment: value('alignment'), languages: value('languages'),
-    skills: value('skills'), talents: value('talents'),
-    magic: checkedMagic(), details,
+    skills: value('skills'), talents: value('talents'), creation,
+    magic: checkedMagic(), spellbook: checkedSpellbook(), details,
     level: Number(value('level')), className: value('className'), species: value('species'), background: value('background'),
     scores: abilities.map((_, index) => Number(value('score' + index))),
     hp, maxHp, armor: Number(value('armor')), speed: Number(value('speed')), notes: value('notes'),
     weapon: weaponName ? { name: weaponName, dice, ability: Number($<HTMLSelectElement>('weapon-ability').value),
       proficient: $<HTMLInputElement>('weapon-proficiency').checked } : undefined,
   } });
-  sheetDialog.close();
 };
 for (const name of ['hp', 'maxHp']) sheetField(name).oninput = () => sheetField('hp').setCustomValidity('');
 for (const name of ['weaponName', 'weaponDice']) sheetField(name).oninput = () => sheetField('weaponDice').setCustomValidity('');
@@ -1305,21 +1861,29 @@ $('request-check').onsubmit = event => {
   event.preventDefault();
   const targets = Array.from($<HTMLSelectElement>('transfer-users').selectedOptions, option => option.value);
   if (!targets.length) return log('Selecione quem deve fazer o teste.', 'sys');
+  const [kind, stat] = $<HTMLSelectElement>('check-stat').value.split(':');
   send({ type: 'check:request', name: $<HTMLInputElement>('check-name').value,
-    dc: $<HTMLInputElement>('check-dc').valueAsNumber, users: targets });
+    dc: $<HTMLInputElement>('check-dc').valueAsNumber, users: targets,
+    skill: kind === 'skill' ? stat : undefined, save: kind === 'save' ? Number(stat) : undefined });
 };
 
-function showCheck(id: string, name: string): void {
-  if (document.getElementById('check-' + id)) return;
+function showCheck(id: string, name: string, modifier?: number): void {
+  const existing = document.getElementById('check-' + id);
+  if (existing) {
+    const field = existing.querySelector('input');
+    if (field && modifier !== undefined) { field.value = String(modifier); field.readOnly = true; }
+    return;
+  }
   const form = document.createElement('form');
   form.id = 'check-' + id;
   const label = document.createElement('label');
-  label.textContent = name + ' · Modificador';
+  label.textContent = name + (modifier === undefined ? ' · Modificador' : ' · Bônus da ficha');
   const bonus = document.createElement('input');
   bonus.type = 'number';
   bonus.min = '-99';
   bonus.max = '99';
-  bonus.value = '0';
+  bonus.value = String(modifier ?? 0);
+  bonus.readOnly = modifier !== undefined;
   bonus.required = true;
   label.append(bonus);
   const mode = document.createElement('select');

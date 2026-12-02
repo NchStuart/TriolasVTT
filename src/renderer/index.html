@@ -45,6 +45,24 @@
       <aside>
         <h3>Na mesa</h3><ul id="users"></ul><p id="starting-level"></p>
         <div id="gm-tools" hidden>
+          <details>
+            <summary>XP e progressão</summary>
+            <form id="xp-adjust">
+              <label class="field">Personagem <select id="xp-character" required></select></label>
+              <p id="xp-character-status"></p>
+              <label class="field">XP a somar ou remover <input id="xp-amount" type="number" min="-9999999" max="9999999" required></label>
+              <label class="field">Motivo <input id="xp-reason" maxlength="150"></label>
+              <button>Registrar XP</button>
+              <button id="level-approve" type="button">Liberar avanço</button>
+            </form>
+            <form id="xp-defeat">
+              <label class="field">Monstro derrotado <select id="xp-monster" required></select></label>
+              <label class="field">Participantes <select id="xp-recipients" multiple size="4"></select></label>
+              <label id="xp-lair-field" hidden><input id="xp-lair" type="checkbox"> XP no covil</label>
+              <p id="xp-defeat-preview"></p>
+              <button>Confirmar derrota e conceder XP</button>
+            </form>
+          </details>
           <section id="character-requests" hidden>
             <h3>Pedidos de novo personagem</h3>
             <div id="character-request-list"></div>
@@ -66,6 +84,7 @@
             <summary>Solicitar teste</summary>
             <form id="request-check">
               <label class="field">Nome do teste <input id="check-name" maxlength="100" required></label>
+              <label class="field">Usar bônus da ficha <select id="check-stat"><option value="">Modificador manual</option></select></label>
               <label class="field">CD <input id="check-dc" type="number" min="1" max="99" value="15" required></label>
               <button>Solicitar aos selecionados</button>
             </form>
@@ -106,6 +125,10 @@
       </aside>
       <section class="scene">
         <nav id="map-tabs" aria-label="Mapas"></nav>
+        <section id="level-status" hidden>
+          <span id="level-text"></span>
+          <button id="level-open" type="button" hidden>Concluir subida de nível</button>
+        </section>
         <button id="delete-map" class="secondary" hidden>Excluir mapa</button>
         <form id="scene-vision" hidden>
           <label>Escala anterior (pés) <input id="scene-feet" type="number" min="5" max="20000" required></label>
@@ -177,11 +200,24 @@
     <button id="request-character" type="button">Criar novo personagem</button>
     <button id="leave-character" class="secondary" type="button">Sair da campanha</button>
   </dialog>
+  <dialog id="level-dialog" aria-labelledby="level-title">
+    <form id="level-form">
+      <h2 id="level-title"></h2>
+      <div id="level-choices"></div>
+      <p id="level-error" role="alert"></p>
+      <button>Salvar novo nível</button>
+      <button id="level-close" type="button" class="secondary">Continuar depois</button>
+    </form>
+  </dialog>
   <dialog id="sheet-dialog">
-    <form id="sheet-form">
+    <form id="sheet-form" novalidate>
       <header class="sheet-heading">
         <h2 id="sheet-title"></h2>
         <nav aria-label="Páginas da ficha"><button id="sheet-page-one" type="button">Personagem</button><button id="sheet-page-two" type="button">Magia e inventário</button></nav>
+        <section id="sheet-errors" class="sheet-errors" hidden aria-live="polite">
+          <strong>Revise antes de salvar</strong>
+          <ul id="sheet-errors-list"></ul>
+        </section>
       </header>
       <p id="sheet-readonly" hidden>Ficha para consulta. O mestre pode alterar seus dados.</p>
       <section id="monster-profile" hidden></section>
@@ -191,7 +227,7 @@
         <label class="field">Nível <input name="level" type="number" min="1" max="20" required></label>
         <label class="field">Classe <input name="className" maxlength="80" list="srd-classes"></label>
         <label class="field">Espécie <input name="species" maxlength="80" list="srd-species"></label>
-        <label class="field">Antecedente <input name="background" maxlength="80"></label>
+        <label class="field">Antecedente <input name="background" maxlength="80" list="srd-backgrounds"></label>
         <label class="field">PV atuais <input name="hp" type="number" min="0" max="9999" required></label>
         <label class="field">PV máximos <input name="maxHp" type="number" min="1" max="9999" required></label>
         <label class="field">Classe de armadura <input name="armor" type="number" min="0" max="99" required></label>
@@ -199,12 +235,19 @@
       </div>
       <datalist id="srd-classes"></datalist>
       <datalist id="srd-species"></datalist>
+      <datalist id="srd-backgrounds"></datalist>
+      <datalist id="alignments"></datalist>
       <p id="sheet-derived"></p>
       <button id="standard-scores" type="button">Usar conjunto padrão</button>
       <button id="starting-hp" type="button">Calcular PV iniciais</button>
+      <fieldset id="guided-creation" hidden>
+        <legend>Escolhas de criação</legend>
+        <div id="creation-options"></div>
+        <p id="creation-summary"></p>
+      </fieldset>
       <div class="sheet-fields" id="sheet-abilities"></div>
       <div class="sheet-fields">
-        <label class="field">Alinhamento <input name="alignment" maxlength="300"></label>
+        <label class="field">Alinhamento <input name="alignment" maxlength="300" list="alignments"></label>
         <label class="field">Idiomas <input name="languages" maxlength="300"></label>
         <label class="field">Perícias proficientes, separadas por vírgula <input name="skills" maxlength="300" placeholder="Perception, Stealth"></label>
         <label class="field">Talentos e escolhas de classe <input name="talents" maxlength="300"></label>
@@ -227,7 +270,8 @@
       <h3>Conjuração e inventário</h3>
       <p id="spell-derived"></p>
       <fieldset><legend>Espaços por círculo</legend><div class="sheet-fields" id="sheet-slots"></div></fieldset>
-      <fieldset id="sheet-magic" hidden><legend>Truques conhecidos e magias preparadas</legend><div id="magic-choices"></div></fieldset>
+      <fieldset id="sheet-spellbook" hidden><legend>Grimório do Mago</legend><p id="spellbook-limit" aria-live="polite"></p><div id="spellbook-choices"></div></fieldset>
+      <fieldset id="sheet-magic" hidden><legend>Truques conhecidos e magias preparadas</legend><p id="magic-limit" aria-live="polite"></p><div id="magic-choices"></div></fieldset>
       <fieldset><legend>Aparência, história, equipamento e moedas</legend><div class="sheet-fields" id="sheet-inventory"></div></fieldset>
       <label class="field">Anotações <textarea name="notes" rows="4" maxlength="5000"></textarea></label>
       </section>
@@ -246,6 +290,6 @@
     </form>
   </dialog>
   <footer id="version" class="version"></footer>
-  <script type="module" src="renderer.js"></script>
+  <script type="module" src="app/renderer.js"></script>
 </body>
 </html>

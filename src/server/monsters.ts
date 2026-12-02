@@ -66,6 +66,12 @@ function localizeStats(text: string): string {
 
 export const monsterIndex = monsters.map(({ id, name, cr, armor, hp }) => ({ id, name, cr: localizeStats(cr), armor, hp }));
 
+export function monsterXp(cr: string, lair = false): number {
+  const match = /XP\s*([\d,.]+)(?:,\s*or\s*([\d,.]+)\s*in lair)?/i.exec(cr);
+  const combatXp = /XP\s*0\s+or\s+10/i.test(cr) ? '10' : undefined;
+  return Number((lair && match?.[2] || combatXp || match?.[1] || '0').replace(/[,.]/g, ''));
+}
+
 const fieldLabels: Record<string, string> = {
   Skills: 'Perícias', Resistances: 'Resistências', Vulnerabilities: 'Vulnerabilidades', Immunities: 'Imunidades',
   Gear: 'Equipamento', Languages: 'Idiomas',
@@ -131,6 +137,7 @@ export function monsterForDisplay(monster?: Monster): Monster | undefined {
   }
   const localized = {
     ...monster, kind: localizeStats(monster.kind), cr: localizeStats(monster.cr),
+    xp: monsterXp(monster.cr), lairXp: /in lair/.test(monster.cr) ? monsterXp(monster.cr, true) : undefined,
     speedText: localizeStats(monster.speedText), senses: localizeStats(senses),
     stats: ['Salvaguardas: ' + saves.join(', '), ...details].join('\n'),
     actions: monster.actions.map((action, index) => ({ ...action, description: displayAction(monster, action, index) })),

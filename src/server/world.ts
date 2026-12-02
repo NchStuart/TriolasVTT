@@ -17,7 +17,7 @@ export interface WorldData {
   archivedCharacters?: Token[];
   characterRequests?: string[];
   chat?: { message: ChatMessage; recipients?: string[] }[];
-  checks?: Record<string, { name: string; dc: number; pending: string[] }>;
+  checks?: Record<string, { name: string; dc: number; pending: string[]; skill?: string; save?: number }>;
 }
 
 /** Persistência do mundo em um único arquivo JSON (escrita atômica). */
